@@ -29,6 +29,7 @@ pub struct RemoteApp {
     held_keys: Vec<u8>,
     modifiers: u8,
     buttons: u8,
+    last_mouse_report: Option<(u16, u16, u8)>,
     last_pointer: Option<Pos2>,
     scroll_acc: f32,
     position: dexter::Position,
@@ -59,6 +60,7 @@ impl RemoteApp {
             held_keys: Vec::new(),
             modifiers: 0,
             buttons: 0,
+            last_mouse_report: None,
             last_pointer: None,
             scroll_acc: 0.0,
             position: (16384, 16384),
@@ -89,6 +91,13 @@ impl RemoteApp {
 
     fn send_mouse(&mut self, pos: Pos2, buttons: u8) {
         if let Some((x, y)) = self.map_pos(pos) {
+            // macOS emits a move before both mouseDown and mouseUp. In
+            // particular, the latter repeats the old pressed state. Compare
+            // complete HID reports, never elapsed time between clicks.
+            if self.last_mouse_report == Some((x, y, buttons)) {
+                return;
+            }
+            self.last_mouse_report = Some((x, y, buttons));
             self.position = (x, y);
             let _ = self.input_tx.send(InputEvent::AbsMouse { x, y, buttons });
         }
@@ -117,6 +126,7 @@ impl RemoteApp {
     }
 
     fn release_manual(&mut self) {
+        self.last_mouse_report = None;
         if !self.held_keys.is_empty() || self.modifiers != 0 {
             self.held_keys.clear();
             self.modifiers = 0;
@@ -522,7 +532,7 @@ impl eframe::App for RemoteApp {
                         PointerButton::Middle => 0x04,
                         _ => 0,
                     };
-                    if bit == 0 {
+                    if bit == 0 || (self.buttons & bit != 0) == pressed {
                         continue;
                     }
                     if self.video_rect.contains(pos) || self.buttons != 0 {
@@ -575,5 +585,115 @@ impl eframe::App for RemoteApp {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jetkvm::VideoFrame;
+    use eframe::App;
+    use std::time::Instant;
+
+    // Run the real viewer with an in-memory sink, including egui redraws.
+    fn viewer() -> impl FnMut(Vec<Event>) -> Vec<(u16, u16, u8)> {
+        let shared = Arc::new(Shared::new());
+        shared.connected.store(true, Ordering::Relaxed);
+        *shared.frame.lock().unwrap() = Some(Arc::new(VideoFrame {
+            width: 160,
+            height: 90,
+            rgba: vec![0; 160 * 90 * 4],
+            decoded_at: Instant::now(),
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let history =
+            History::init(rusqlite::Connection::open_in_memory().unwrap(), "fake").unwrap();
+        let mut app = RemoteApp::new(shared, tx, Config::default(), history);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = move |events| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.ui(ui, &mut frame);
+                if ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("test redraw");
+                }
+            });
+            output.textures_delta.clear();
+            let mut reports = vec![];
+            while let Ok(event) = rx.try_recv() {
+                let InputEvent::AbsMouse { x, y, buttons } = event else {
+                    panic!("unexpected input")
+                };
+                reports.push((x, y, buttons));
+            }
+            reports
+        };
+        // Let egui measure the toolbars before mapping the first pointer.
+        assert!(run(vec![]).is_empty());
+        run
+    }
+
+    fn mac_button(pos: Pos2, button: PointerButton, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]
+    }
+
+    #[test]
+    fn mac_click_has_one_press_and_one_release_even_across_redraws() {
+        let mut run = viewer();
+        let pos = Pos2::new(460., 330.);
+        let (x, y, _) = run(vec![Event::PointerMoved(pos)])[0];
+        let down = mac_button(pos, PointerButton::Primary, true);
+        let up = mac_button(pos, PointerButton::Primary, false);
+        assert_eq!(run(down.clone()), [(x, y, 1)]);
+        assert!(run(down.clone()).is_empty());
+        assert_eq!(run(up.clone()), [(x, y, 0)]);
+        assert!(run(up.clone()).is_empty());
+        let click = [down, up].concat();
+        assert_eq!(run(click.clone()), [(x, y, 1), (x, y, 0)]);
+        assert_eq!(
+            run([click.clone(), click].concat()),
+            [(x, y, 1), (x, y, 0), (x, y, 1), (x, y, 0)]
+        );
+    }
+
+    #[test]
+    fn drags_keep_motion_and_button_changes_and_release_on_focus_loss() {
+        let mut run = viewer();
+        let start = Pos2::new(450., 330.);
+        let end = Pos2::new(660., 310.);
+        let (x, y, _) = run(vec![Event::PointerMoved(start)])[0];
+        assert_eq!(
+            run(mac_button(start, PointerButton::Primary, true)),
+            [(x, y, 1)]
+        );
+        let moves = run(vec![Event::PointerMoved(end), Event::PointerMoved(end)]);
+        assert_eq!(moves.len(), 1);
+        let (a, b, buttons) = moves[0];
+        assert_ne!((a, b), (x, y));
+        assert_eq!(buttons, 1);
+        assert_eq!(
+            run(mac_button(end, PointerButton::Secondary, true)),
+            [(a, b, 3)]
+        );
+        assert_eq!(
+            run(mac_button(end, PointerButton::Primary, false)),
+            [(a, b, 2)]
+        );
+        assert_eq!(run(vec![Event::WindowFocused(false)]), [(a, b, 0)]);
+        assert_eq!(run(vec![Event::PointerMoved(end)]), [(a, b, 0)]);
+        assert!(run(mac_button(end, PointerButton::Secondary, false)).is_empty());
     }
 }

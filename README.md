@@ -4,9 +4,9 @@ A JetKVM remote control client for macOS and desktop Linux, written in Rust.
 
 It connects to the JetKVM over WebRTC, decodes the H.264 video stream and
 shows it in a window. It plays JetKVM audio through the default local output.
-Keyboard, mouse buttons, pointer movement and the
-mouse wheel are sent back to the target computer over the WebRTC `rpc`
-data channel as JSON-RPC calls.
+Keyboard and mouse input travel over WebRTC. In Direct mode, the viewer
+skips identical pointer reports while preserving each press and release,
+including fast double-clicks and drags.
 
 ## Requirements
 
@@ -219,8 +219,8 @@ mock HID receiver, never the real JetKVM.
 1. If `password` is set, it calls `POST /auth/login-local` and keeps the
    `authToken` cookie.
 2. It opens the signaling WebSocket at `/webrtc/signaling/client`, sends an
-   SDP offer with receive-only H.264 video and G.722/PCMU audio and a reliable data
-   channel named `rpc`. If the WebSocket fails, it falls back to the legacy
+   SDP offer with receive-only H.264 video and G.722/PCMU audio and reliable
+   data channels named `rpc` and `hidrpc`. If the WebSocket fails, it falls back to the legacy
    `POST /webrtc/session` endpoint.
 3. Incoming RTP packets are depacketized (RFC 6184: single NAL, STAP-A,
    FU-A) and passed to a separate decode task. This keeps the RTP queue empty
@@ -230,10 +230,11 @@ mock HID receiver, never the real JetKVM.
    packet or a decode error, so the stream recovers quickly.
    The RGBA texture is reused; the client does not allocate a new texture for
    every frame.
-4. Input is sent as JSON-RPC 2.0 text messages on the `rpc` data channel:
-   - `keyboardReport` (`modifier`, `keys` with USB HID usage codes)
-   - `absMouseReport` (`x`, `y` in 0..32767, `buttons` bitmask)
-   - `wheelReport` (`wheelY`, `wheelX`)
+4. If the device confirms HID RPC v1, the client sends pointer coordinates
+   (0..32767) and mouse button states in order on `hidrpc`. Otherwise it uses
+   JSON-RPC `absMouseReport` on `rpc` for that connection. Each report goes
+   over one channel only. Keyboard and scroll events use `keyboardReport`
+   and `wheelReport` on `rpc`.
 
 The device only chooses H.264 when the offer does not contain H.265, so the
 client registers only H.264 for video.
@@ -245,11 +246,16 @@ AI input. The receiver requests a 4 MiB UDP buffer, reorders packets for up to
 25 ms, discards broken frames, and limits the decoder queue to 12 frames. During
 recovery it can restart OpenH264 on a self-contained keyframe without dropping
 control. The event journal records HDMI state, packet counts, losses, decoder
-errors and queue drops at recovery and timeout.
+errors and queue drops at recovery and timeout. For a run of decoder failures,
+it includes the exact first OpenH264 error and the latest one if it changed.
 
-The client reconnects after 15 seconds without fresh video, after 18 seconds
-without an initial frame, or if the track ends. It waits while HDMI explicitly
-reports no signal and allows another 18 seconds when the signal returns.
+The client reconnects early when at least 30 decoder errors span three seconds
+without a decoded frame. A good frame or a one-second gap between errors resets
+the count. If the stream is silent, the client waits 15 seconds after the last
+frame or 18 seconds for an initial frame. It reconnects if the track ends.
+While HDMI explicitly reports no signal, the client keeps control connected.
+When the signal returns, it allows 18 seconds for startup unless the decoder
+begins failing continuously again.
 A stopped task does not automatically resume.
 
 To check video without opening a window, close other clients and run

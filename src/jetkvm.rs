@@ -1,5 +1,5 @@
-//! JetKVM connection: WebRTC signaling, audio and video playback and the "rpc"
-//! data channel used for keyboard and mouse reports.
+//! JetKVM connection: WebRTC signaling, audio and video playback and the
+//! "rpc" and "hidrpc" data channels.
 
 use crate::audio::{Audio, G722, PCMU};
 use crate::config::Config;
@@ -23,7 +23,7 @@ use tokio::time::{interval, timeout, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
-use webrtc::data_channel::DataChannelEvent;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine as WebrtcMediaEngine, PeerConnection,
@@ -53,6 +53,9 @@ pub enum VideoHealth {
 const STALE: Duration = Duration::from_secs(2);
 const RECOVER_AFTER: Duration = Duration::from_secs(15);
 const STARTUP_LIMIT: Duration = Duration::from_secs(18);
+const DECODE_FAILURE_LIMIT: Duration = Duration::from_secs(3);
+const DECODE_FAILURE_GAP: Duration = Duration::from_secs(1);
+const MIN_DECODE_ERRORS: u64 = 30;
 
 fn health(age: Option<Duration>) -> VideoHealth {
     match age {
@@ -62,10 +65,27 @@ fn health(age: Option<Duration>) -> VideoHealth {
     }
 }
 
-fn needs_reconnect(age: Option<Duration>, connected_for: Duration) -> bool {
+fn reconnect_reason(
+    age: Option<Duration>,
+    connected_for: Duration,
+    hdmi: Option<bool>,
+    reacquiring: bool,
+    decoder_failing: bool,
+) -> Option<&'static str> {
+    if hdmi == Some(false) || health(age) == VideoHealth::Live {
+        return None;
+    }
+    // A stream of rejected frames is different from waiting for HDMI to start.
+    if decoder_failing {
+        return Some("sustained H.264 decode failures");
+    }
+    if reacquiring {
+        return None;
+    }
     match age {
-        Some(elapsed) => elapsed >= RECOVER_AFTER,
-        None => connected_for >= STARTUP_LIMIT,
+        Some(elapsed) if elapsed >= RECOVER_AFTER => Some("video stalled for 15 s"),
+        None if connected_for >= STARTUP_LIMIT => Some("no video after 18 s"),
+        _ => None,
     }
 }
 
@@ -118,6 +138,84 @@ pub enum InputEvent {
     Keyboard { modifier: u8, keys: Vec<u8> },
     AbsMouse { x: u16, y: u16, buttons: u8 },
     Wheel { x: i16, y: i16 },
+}
+
+// JetKVM HID RPC v1. A successful handshake selects one transport for the
+// entire connection. Never replay a possibly delivered press on another one.
+async fn negotiate_pointer(hid: &dyn DataChannel) -> Result<()> {
+    const HELLO: &[u8] = &[0x01, 0x01];
+    timeout(Duration::from_millis(1500), async {
+        while let Some(event) = hid.poll().await {
+            match event {
+                DataChannelEvent::OnOpen => hid.send(HELLO.into()).await?,
+                DataChannelEvent::OnMessage(msg) if msg.data.as_ref() == HELLO => return Ok(()),
+                DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
+                _ => {}
+            }
+        }
+        bail!("HID channel closed during handshake")
+    })
+    .await
+    .context("HID handshake timed out")?
+}
+
+fn pointer_report(x: u16, y: u16, buttons: u8) -> [u8; 10] {
+    // TypePointerReport, two big-endian int32 coordinates, button mask.
+    let mut report = [0; 10];
+    report[0] = 0x03;
+    report[1..5].copy_from_slice(&u32::from(x).to_be_bytes());
+    report[5..9].copy_from_slice(&u32::from(y).to_be_bytes());
+    report[9] = buttons;
+    report
+}
+
+async fn send_input(
+    rpc: &dyn DataChannel,
+    hid: Option<&dyn DataChannel>,
+    rpc_id: u64,
+    event: &InputEvent,
+) -> Result<()> {
+    if let (Some(hid), InputEvent::AbsMouse { x, y, buttons }) = (hid, event) {
+        let report = pointer_report(*x, *y, *buttons);
+        hid.send(report.as_slice().into())
+            .await
+            .context("send HID pointer report")?;
+        return Ok(());
+    }
+
+    let (method, params) = match event {
+        InputEvent::Keyboard { modifier, keys } => (
+            "keyboardReport",
+            serde_json::json!({"modifier": modifier, "keys": keys}),
+        ),
+        InputEvent::AbsMouse { x, y, buttons } => (
+            "absMouseReport",
+            serde_json::json!({"x": x, "y": y, "buttons": buttons}),
+        ),
+        InputEvent::Wheel { x, y } => {
+            ("wheelReport", serde_json::json!({"wheelY": y, "wheelX": x}))
+        }
+        InputEvent::EnableAudio => (
+            "setAudioConfig",
+            serde_json::json!({"params":{"enabled":true}}),
+        ),
+    };
+    let id = if matches!(event, InputEvent::EnableAudio) {
+        serde_json::json!("enable-audio")
+    } else {
+        serde_json::json!(rpc_id)
+    };
+    tracing::debug!("send input: {method} {params}");
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    rpc.send_text(&request.to_string())
+        .await
+        .context("send input report")?;
+    Ok(())
 }
 
 type Ws =
@@ -336,6 +434,12 @@ async fn run_connection(
         .create_data_channel("rpc", None)
         .await
         .context("create rpc data channel")?;
+    // The default data channel is reliable and ordered. JetKVM processes
+    // pointer reports from this channel serially on its HID queue.
+    let hid = pc
+        .create_data_channel("hidrpc", None)
+        .await
+        .context("create HID data channel")?;
     for kind in [RtpCodecKind::Video, RtpCodecKind::Audio] {
         pc.add_transceiver_from_kind(
             kind,
@@ -459,6 +563,17 @@ async fn run_connection(
         });
     }
 
+    let use_hid = match negotiate_pointer(hid.as_ref()).await {
+        Ok(()) => {
+            tracing::info!("Using ordered JetKVM HID RPC v1 for pointer reports");
+            true
+        }
+        Err(e) => {
+            tracing::warn!("{e:#}. Using legacy mouse RPC");
+            false
+        }
+    };
+    let mut hid_open = true;
     // Drop stale input events that piled up while disconnected.
     while input_rx.try_recv().is_ok() {}
 
@@ -520,17 +635,26 @@ async fn run_connection(
                 // Keep the control channel alive while HDMI is explicitly offline.
                 if state == VideoHealth::Live { hdmi_resumed = None; }
                 let reacquiring = hdmi_resumed.is_some_and(|at: Instant| at.elapsed() < STARTUP_LIMIT);
-                let reconnect = hdmi != Some(false) && !reacquiring && needs_reconnect(age,connected_at.elapsed());
-                if elapsed >= STALE && (!stats.recovering.swap(true,Ordering::AcqRel) || reconnect) {
-                    let line = format!("Video {} · HDMI {} · RTP {packets} (+{recent} last tick) · lost {} · late/duplicate {} · decoded {} · errors {} · queue drops {} · keyframe requests {}",
-                        if reconnect {"timeout"} else {"recovery"}, match hdmi {Some(true)=>"ready", Some(false)=>"offline",None=>"unknown"},
-                        stats.gaps.load(Ordering::Relaxed), stats.out_of_order.load(Ordering::Relaxed),stats.decoded.load(Ordering::Relaxed),stats.decode_errors.load(Ordering::Relaxed),stats.dropped.load(Ordering::Relaxed),stats.pli.load(Ordering::Relaxed));
+                let failures = stats.failures.lock().unwrap().clone();
+                let failing = failures.as_ref().is_some_and(|f| f.sustained(Instant::now()));
+                let reconnect = reconnect_reason(age, connected_at.elapsed(), hdmi, reacquiring, failing);
+                if (elapsed >= STALE && !stats.recovering.swap(true,Ordering::AcqRel)) || reconnect.is_some() {
+                    let line = stats.diagnostic(hdmi, packets, recent, reconnect, failures.as_ref());
                     tracing::warn!("{line}");
                     *shared.video_diagnostic.lock().unwrap() = Some(line);
                     ctx.request_repaint();
                 }
-                if reconnect {
-                    break Err(anyhow!(if age.is_some() {"video stalled for 15 s"} else {"no video after 18 s"}));
+                if let Some(reason) = reconnect {
+                    break Err(anyhow!(reason));
+                }
+            }
+            event = hid.poll(), if hid_open => {
+                // Drain unsolicited keyboard status notifications as well.
+                if matches!(event, None | Some(DataChannelEvent::OnClose | DataChannelEvent::OnError)) {
+                    if use_hid {
+                        break Err(anyhow!("HID data channel closed"));
+                    }
+                    hid_open = false;
                 }
             }
             maybe_event = rpc.poll() => {
@@ -548,7 +672,10 @@ async fn run_connection(
                             if event["method"] == "videoInputState" {
                                 let input = &event["params"];
                                 if let Some(ready) = input["ready"].as_bool() {
-                                    if ready && hdmi == Some(false) { hdmi_resumed = Some(Instant::now()); }
+                                    if ready && hdmi == Some(false) {
+                                        hdmi_resumed = Some(Instant::now());
+                                        stats.failures.lock().unwrap().take();
+                                    }
                                     hdmi = Some(ready);
                                 }
                                 tracing::debug!("HDMI ready={} {}x{} at {} Hz", input["ready"],input["width"],input["height"],input["fps"]);
@@ -570,28 +697,9 @@ async fn run_connection(
             maybe_input = input_rx.recv() => {
                 let Some(event) = maybe_input else { break Ok(()); };
                 rpc_id = rpc_id.wrapping_add(1);
-                let (method, params) = match &event {
-                    InputEvent::Keyboard { modifier, keys } => {
-                        ("keyboardReport", serde_json::json!({"modifier": modifier, "keys": keys}))
-                    }
-                    InputEvent::AbsMouse { x, y, buttons } => {
-                        ("absMouseReport", serde_json::json!({"x": x, "y": y, "buttons": buttons}))
-                    }
-                    InputEvent::Wheel { x, y } => {
-                        ("wheelReport", serde_json::json!({"wheelY": y, "wheelX": x}))
-                    }
-                    InputEvent::EnableAudio => ("setAudioConfig", serde_json::json!({"params":{"enabled":true}})),
-                };
-                let id = if matches!(event, InputEvent::EnableAudio) { serde_json::json!("enable-audio") } else { serde_json::json!(rpc_id) };
-                tracing::debug!("send input: {method} {params}");
-                let request = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "method": method,
-                    "params": params,
-                });
-                if let Err(e) = rpc.send_text(&request.to_string()).await {
-                    break Err(anyhow!("send input report: {e}"));
+                let pointer = use_hid.then_some(hid.as_ref());
+                if let Err(e) = send_input(rpc.as_ref(), pointer, rpc_id, &event).await {
+                    break Err(e);
                 }
                 if let InputEvent::AbsMouse { x, y, buttons } = event {
                     shared.cursor.lock().unwrap().report(x,y,buttons,std::time::Instant::now());
@@ -627,7 +735,96 @@ struct VideoStats {
     out_of_order: AtomicU64,
     pli: AtomicU64,
     queued: AtomicU64,
-    last_error: Mutex<Option<String>>,
+    failures: Mutex<Option<DecodeFailures>>,
+}
+
+#[derive(Clone, Debug)]
+struct DecodeFailures {
+    started: Instant,
+    latest: Instant,
+    count: u64,
+    first_error: String,
+    last_error: String,
+}
+
+impl DecodeFailures {
+    fn sustained(&self, now: Instant) -> bool {
+        self.count >= MIN_DECODE_ERRORS
+            && self.latest.duration_since(self.started) >= DECODE_FAILURE_LIMIT
+            && now.duration_since(self.latest) < DECODE_FAILURE_GAP
+    }
+
+    fn diagnostic(&self) -> String {
+        let mut detail = format!(
+            " · {} decoder failures · first: {}",
+            self.count, self.first_error
+        );
+        if self.last_error != self.first_error {
+            detail.push_str(" · latest: ");
+            detail.push_str(&self.last_error);
+        }
+        detail
+    }
+}
+
+impl VideoStats {
+    fn diagnostic(
+        &self,
+        hdmi: Option<bool>,
+        packets: u64,
+        recent: u64,
+        reason: Option<&str>,
+        failures: Option<&DecodeFailures>,
+    ) -> String {
+        let hdmi = match hdmi {
+            Some(true) => "ready",
+            Some(false) => "offline",
+            None => "unknown",
+        };
+        let event = match reason {
+            Some(reason) => format!("timeout · {reason}"),
+            None => "recovery".into(),
+        };
+        let mut line = format!(
+            "Video {event} · HDMI {hdmi} · RTP {packets} (+{recent} last tick) · lost {} · late/duplicate {} · decoded {} · errors {} · queue drops {} · keyframe requests {}",
+            self.gaps.load(Ordering::Relaxed),
+            self.out_of_order.load(Ordering::Relaxed),
+            self.decoded.load(Ordering::Relaxed),
+            self.decode_errors.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+            self.pli.load(Ordering::Relaxed),
+        );
+        if let Some(failures) = failures {
+            line.push_str(&failures.diagnostic());
+        }
+        line
+    }
+
+    fn decode_failed(&self, now: Instant, error: String) {
+        self.decode_errors.fetch_add(1, Ordering::Relaxed);
+        let mut failures = self.failures.lock().unwrap();
+        if let Some(f) = failures.as_mut() {
+            if now.duration_since(f.latest) < DECODE_FAILURE_GAP {
+                f.latest = now;
+                f.count += 1;
+                f.last_error = error;
+                return;
+            }
+        }
+        *failures = Some(DecodeFailures {
+            started: now,
+            latest: now,
+            count: 1,
+            first_error: error.clone(),
+            last_error: error,
+        });
+    }
+
+    fn frame_decoded(&self) {
+        self.failures.lock().unwrap().take();
+        self.decoded.fetch_add(1, Ordering::Relaxed);
+        self.recovering.store(false, Ordering::Release);
+    }
 }
 
 async fn video_loop(
@@ -677,7 +874,7 @@ async fn video_loop(
                     stats.out_of_order.load(Ordering::Relaxed),
                     stats.pli.load(Ordering::Relaxed),
                     stats.queued.load(Ordering::Relaxed),
-                    *stats.last_error.lock().unwrap(),
+                    stats.failures.lock().unwrap().as_ref().map(|f| &f.last_error),
                 );
             }
             maybe_event = track.poll() => {
@@ -782,8 +979,7 @@ async fn decode_loop(
         }
         match decoder.decode(&au) {
             Ok(Some(yuv)) => {
-                stats.decoded.fetch_add(1, Ordering::Relaxed);
-                stats.recovering.store(false, Ordering::Release);
+                stats.frame_decoded();
                 if is_idr {
                     need_keyframe.store(false, Ordering::Release);
                 }
@@ -814,9 +1010,8 @@ async fn decode_loop(
             }
             Ok(None) => {}
             Err(e) => {
-                stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                stats.decode_failed(Instant::now(), e.to_string());
                 need_keyframe.store(true, Ordering::Release);
-                *stats.last_error.lock().unwrap() = Some(e.to_string());
                 tracing::debug!("H.264 decode error (kept going): {e}");
             }
         }
@@ -826,6 +1021,8 @@ async fn decode_loop(
 #[test]
 fn video_watchdog_allows_slow_start_and_reconnects_on_stall() {
     let secs = Duration::from_secs;
+    let needs_reconnect =
+        |age, connected_for| reconnect_reason(age, connected_for, None, false, false).is_some();
     assert_eq!(health(None), VideoHealth::Waiting);
     assert!(!needs_reconnect(None, secs(5)));
     assert!(needs_reconnect(None, STARTUP_LIMIT));
@@ -835,6 +1032,107 @@ fn video_watchdog_allows_slow_start_and_reconnects_on_stall() {
     assert!(needs_reconnect(Some(RECOVER_AFTER), secs(60)));
     assert_eq!(health(Some(Duration::ZERO)), VideoHealth::Live);
     assert!(!needs_reconnect(Some(Duration::ZERO), secs(60)));
+}
+
+#[test]
+fn continuous_decoder_errors_reconnect_early_and_keep_exact_details() {
+    let stats = VideoStats::default();
+    let start = Instant::now();
+    let first = openh264::Error::msg("missing parameter sets").to_string();
+    let last = openh264::Error::msg("missing reference").to_string();
+    stats.decode_failed(start, first.clone());
+    for i in 1..=180 {
+        let now = start + Duration::from_secs(i) / 60;
+        stats.decode_failed(now, last.clone());
+        let failures = stats.failures.lock().unwrap();
+        let f = failures.as_ref().unwrap();
+        assert_eq!(f.sustained(now), i == 180);
+    }
+    let failures = stats.failures.lock().unwrap();
+    let f = failures.as_ref().unwrap();
+    assert!(f.diagnostic().contains(&first));
+    assert!(f.diagnostic().contains(&last));
+    let age = Duration::from_secs(3);
+    let failing = f.sustained(start + age);
+    assert!(reconnect_reason(None, age, Some(true), false, failing).is_some());
+    assert!(reconnect_reason(Some(age), age, None, false, failing).is_some());
+    assert!(reconnect_reason(Some(age), age, Some(true), true, failing).is_some());
+    assert!(!f.sustained(start + age + DECODE_FAILURE_GAP));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn missing_parameter_sets_reach_the_recovery_log() {
+    // Deliver a P-slice to a new decoder before any parameter sets arrive.
+    let slice = vec![0, 0, 0, 1, 0x41, 0xe0, 0x20, 0x80];
+    let stats = Arc::new(VideoStats::default());
+    let need_keyframe = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = mpsc::channel(1);
+    stats.queued.store(1, Ordering::Relaxed);
+    tx.send(slice).await.unwrap();
+    drop(tx);
+    decode_loop(
+        &mut rx,
+        Arc::new(Shared::new()),
+        egui::Context::default(),
+        need_keyframe.clone(),
+        stats.clone(),
+    )
+    .await;
+    assert!(need_keyframe.load(Ordering::Acquire));
+    let failures = stats.failures.lock().unwrap();
+    let line = stats.diagnostic(Some(true), 1, 1, None, failures.as_ref());
+    assert!(line.contains("decoded 0 · errors 1"), "{line}");
+    assert!(
+        line.contains("OpenH264") && line.contains("Native:16."),
+        "{line}"
+    );
+}
+
+#[test]
+fn decoder_errors_reset_after_good_frame_or_interruption() {
+    let stats = VideoStats::default();
+    let start = Instant::now();
+    for i in 0..10 {
+        stats.decode_failed(start + Duration::from_millis(i * 500), "sporadic".into());
+    }
+    let now = start + Duration::from_secs(5);
+    assert!(!stats
+        .failures
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .sustained(now));
+    stats.decode_failed(now + DECODE_FAILURE_GAP, "new".into());
+    {
+        let failures = stats.failures.lock().unwrap();
+        let f = failures.as_ref().unwrap();
+        assert_eq!(f.count, 1);
+        assert_eq!(f.diagnostic().matches("new").count(), 1);
+        assert!(!f.diagnostic().contains("sporadic"));
+    }
+    stats.frame_decoded();
+    assert!(stats.failures.lock().unwrap().is_none());
+    assert_eq!(stats.decode_errors.load(Ordering::Relaxed), 11);
+}
+
+#[test]
+fn offline_hdmi_and_live_video_do_not_trigger_decoder_reconnects() {
+    let long = Duration::from_secs(60);
+    assert_eq!(reconnect_reason(None, long, Some(false), false, true), None);
+    assert_eq!(
+        reconnect_reason(Some(long), long, Some(false), false, false),
+        None
+    );
+    assert_eq!(
+        reconnect_reason(Some(long), long, Some(true), true, false),
+        None
+    );
+    assert_eq!(
+        reconnect_reason(Some(Duration::ZERO), long, Some(true), false, true),
+        None
+    );
 }
 
 #[cfg(test)]
@@ -1062,4 +1360,13 @@ fn parse_candidate_message(text: &str) -> Option<RTCIceCandidateInit> {
         return None;
     }
     candidate_from_value(&value["data"])
+}
+
+#[test]
+fn ordered_pointer_reports_use_jetkvm_hid_v1_wire_format() {
+    assert_eq!(
+        pointer_report(0x1234, 32767, 3),
+        [3, 0, 0, 0x12, 0x34, 0, 0, 0x7f, 0xff, 3]
+    );
+    assert_eq!(pointer_report(1, 256, 0), [3, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
 }
