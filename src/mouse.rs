@@ -58,7 +58,57 @@ impl Region {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Full-screen bounds in thousandths, independent of planner JPEG size.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Focus(pub [u16; 4]);
+
+impl Focus {
+    fn center(self) -> Result<(u16, u16)> {
+        self.validate()?;
+        let [l, t, r, b] = self.0;
+        ensure!(
+            r - l <= 180 && b - t <= 200,
+            "Use tight boxes around individual objects for a center drag"
+        );
+        let mid = |a: u16, b: u16| (((a + b) as u32 * 32767 + 1000) / 2000) as u16;
+        Ok((mid(l, r), mid(t, b)))
+    }
+
+    fn validate(self) -> Result<()> {
+        let [l, t, r, b] = self.0;
+        ensure!(
+            l < r && t < b && r <= 1000 && b <= 1000 && r - l >= 10 && b - t >= 10,
+            "Use [left, top, right, bottom] within 0..1000, at least 10 units per side"
+        );
+        Ok(())
+    }
+
+    // Include context without changing the displayed aspect ratio.
+    pub fn crop(self) -> (u16, u16, u16) {
+        let [l, t, r, b] = self.0;
+        let span = (2 * (r - l).max(b - t)).clamp(100, 1000);
+        let start = |a: u16, b: u16| ((a + b) / 2).saturating_sub(span / 2).min(1000 - span);
+        (start(l, r), start(t, b), span)
+    }
+
+    pub fn unproject(self, (x, y): (u16, u16)) -> Result<(u16, u16)> {
+        let (left, top, span) = self.crop();
+        let [l, t, r, b] = self.0;
+        let map = |origin: u16, n: u16| origin as u32 * 32767 + n as u32 * span as u32;
+        let (x, y) = (map(left, x), map(top, y));
+        ensure!(
+            (l as u32 * 32767..=r as u32 * 32767).contains(&x)
+                && (t as u32 * 32767..=b as u32 * 32767).contains(&y),
+            "No input sent: Dexter missed the focus box. Check the object's outline and position."
+        );
+        Ok((
+            ((x + 500) / 1000).max(1) as u16,
+            ((y + 500) / 1000).max(1) as u16,
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
     pub gesture: Kind,
@@ -66,6 +116,12 @@ pub struct Command {
     pub label: Option<String>,
     pub region: Option<Region>,
     pub destination: Option<String>,
+    pub target_box: Option<Focus>,
+    pub destination_box: Option<Focus>,
+    #[serde(default)]
+    pub drag_centers: bool,
+    #[serde(default)]
+    pub animated: bool,
 }
 
 fn short_phrase(text: &str) -> &str {
@@ -112,8 +168,74 @@ fn visible_target(text: &str) -> Result<()> {
 }
 
 impl Command {
+    pub fn centers(&self) -> Result<[(u16, u16); 2]> {
+        let (Kind::Drag, Some(start), Some(end)) =
+            (self.gesture, self.target_box, self.destination_box)
+        else {
+            anyhow::bail!("Center drag needs a drag with both visible boxes")
+        };
+        let a = start.center()?;
+        let b = end.center()?;
+        ensure!(
+            self.region.is_none_or(|r| r.contains(a.0, a.1)),
+            "Source box outside requested region"
+        );
+        let ([l, t, r, bottom], [x, y, right, lower]) = (start.0, end.0);
+        ensure!(
+            r <= x || right <= l || bottom <= y || lower <= t,
+            "Use two separate non-overlapping objects"
+        );
+        Ok([a, b])
+    }
+
+    pub fn drag_endpoints(&self) -> Result<[Self; 2]> {
+        self.validate()?;
+        ensure!(self.gesture == Kind::Drag, "Expected drag");
+        let mut source = self.clone();
+        source.drag_centers = false;
+        source.gesture = Kind::LeftClick;
+        let target = source.destination.take().unwrap();
+        let drop = Self {
+            gesture: Kind::LeftClick,
+            target,
+            region: None,
+            label: None,
+            destination: None,
+            target_box: source.destination_box.take(),
+            destination_box: None,
+            drag_centers: false,
+            animated: false,
+        };
+        Ok([source, drop])
+    }
+
+    pub fn settle_ms(&self, configured: u64) -> u64 {
+        if self.animated || self.gesture == Kind::Drag {
+            configured.max(2200)
+        } else {
+            configured
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         visible_target(&self.target)?;
+        if self.drag_centers {
+            self.centers()?;
+        }
+        if let Some(area) = self.target_box {
+            ensure!(
+                matches!(self.gesture, Kind::Drag | Kind::LeftClick),
+                "Use target_box only for left_click or drag"
+            );
+            area.validate()?;
+        }
+        if let Some(area) = self.destination_box {
+            ensure!(
+                self.gesture == Kind::Drag,
+                "Use destination_box only for drag"
+            );
+            area.validate()?;
+        }
         if let Some(label) = &self.label {
             let text = label.trim().trim_matches('"');
             ensure!(

@@ -1,5 +1,6 @@
 mod agent;
 mod app;
+mod audio;
 mod config;
 mod cursor;
 mod dexter;
@@ -11,6 +12,7 @@ mod keymap;
 mod mouse;
 mod planner;
 mod progress;
+mod tavily;
 mod usage;
 mod video;
 
@@ -79,10 +81,8 @@ fn main() -> Result<()> {
             .with_title(&config.window_title)
             .with_inner_size([config.window_width as f32, config.window_height as f32])
             .with_min_inner_size([320.0, 240.0])
-            // Keep a composited window. A fully opaque fullscreen window can
-            // make Hyprland try direct scanout, which goes black on some
-            // Mesa/V3D setups while the app keeps drawing.
-            .with_transparent(true),
+            // On Linux, keep Hyprland from using direct scanout on Mesa/V3D.
+            .with_transparent(cfg!(target_os = "linux")),
         ..Default::default()
     };
 
@@ -94,6 +94,7 @@ fn main() -> Result<()> {
         &title,
         native_options,
         Box::new(move |cc| {
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
             jetkvm::spawn_worker(
                 worker_config,
                 worker_shared.clone(),

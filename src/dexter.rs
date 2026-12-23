@@ -1,6 +1,6 @@
 //! Dexter-1 v106 (Steelman-Labs/dexter, src/interfaces/vla_{protocol,client}).
 use crate::jetkvm::{InputEvent, Shared, VideoFrame};
-use crate::mouse::{Command, Kind, Region};
+use crate::mouse::{Command, Focus, Kind, Region};
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -113,22 +113,33 @@ impl Job {
             stopped: false,
         }));
         let sink = output.clone();
-        std::thread::Builder::new().name("agent".into()).spawn(move || {
-            let log = |line| {
-                let _ = log_tx.send((time::OffsetDateTime::now_utc(), line));
-                ctx.request_repaint();
-            };
-            let result = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = cancelled => Ok("Stopped".to_owned()),
-                    answer = tokio::time::timeout(task.timeout(), task.run(&shared, &sink, &log, save, meter)) => answer.context("Agent timed out")?,
-                }
-            }));
-            sink.lock().unwrap().stop();
-            let status = result.unwrap_or_else(|e| format!("Error: {e:#}"));
-            log(format!("{status} · {:.2} s total", started.elapsed().as_secs_f32()));
-        })?;
+        std::thread::Builder::new()
+            .name("agent".into())
+            .spawn(move || {
+                let log = |line| {
+                    let _ = log_tx.send((time::OffsetDateTime::now_utc(), line));
+                    ctx.request_repaint();
+                };
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|rt| {
+                        rt.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = cancelled => Ok("Stopped".to_owned()),
+                                answer = task.run(&shared, &sink, &log, save, meter) => answer,
+                            }
+                        })
+                    });
+                sink.lock().unwrap().stop();
+                let status = result.unwrap_or_else(|e| format!("Error: {e:#}"));
+                log(format!(
+                    "{status} · {:.2} s total",
+                    started.elapsed().as_secs_f32()
+                ));
+            })?;
         Ok(Self {
             started,
             logs,
@@ -224,6 +235,30 @@ pub fn jpeg(frame: &VideoFrame) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn preview_jpeg(frame: &VideoFrame, focus: Option<Focus>) -> Result<Vec<u8>> {
+    let Some(area) = focus else {
+        return jpeg(frame);
+    };
+    let (left, top, span) = area.crop();
+    let (w, h) = (frame.width as u32, frame.height as u32);
+    let src = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, frame.rgba.as_slice())
+        .context("Invalid frame")?;
+    let crop = image::imageops::crop_imm(
+        &src,
+        w * left as u32 / 1000,
+        h * top as u32 / 1000,
+        (w * span as u32 / 1000).max(1),
+        (h * span as u32 / 1000).max(1),
+    );
+    let zoom = image::imageops::resize(&*crop, w, h, image::imageops::FilterType::Nearest);
+    jpeg(&VideoFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: zoom.into_raw(),
+        decoded_at: frame.decoded_at,
+    })
+}
+
 /// One Dexter instruction describes one gesture. A model chunk can contain
 /// more clicks, even after the UI has already reacted to the first one.
 struct Gesture {
@@ -231,6 +266,7 @@ struct Gesture {
     releases: u8,
     inside_start: bool,
     last_press: Option<Position>,
+    last_release: Option<Position>,
 }
 impl Gesture {
     fn new(instruction: &str) -> Self {
@@ -248,6 +284,7 @@ impl Gesture {
                     || text.contains("in the start menu")
                     || text.contains("from the start menu")),
             last_press: None,
+            last_release: None,
         }
     }
     fn done(&self) -> bool {
@@ -266,19 +303,39 @@ impl Gesture {
     fn record(&mut self, before: u8, buttons: u8, position: Position) {
         if before == 0 && buttons != 0 {
             self.last_press = Some(position);
+            self.last_release = None;
         }
         if before != 0 && buttons == 0 {
             self.releases += 1;
+            self.last_release = Some(position);
         }
     }
-    fn report(&self, size: (usize, usize)) -> String {
+    fn report(&self, kind: Kind, size: (usize, usize)) -> String {
         if let Some((x, y)) = self.last_press {
             let px = x as usize * size.0 / 32768;
             let py = y as usize * size.1 / 32768;
+            if kind == Kind::Drag {
+                let Some(end) = self.last_release else {
+                    return format!("Dexter: drag interrupted after press ({px}, {py}). Check the screen before retrying.");
+                };
+                let dx = end.0 as usize * size.0 / 32768;
+                let dy = end.1 as usize * size.1 / 32768;
+                let hint = if distance((x, y), end, size) < drag_minimum(size) {
+                    "Released near the source. This may have selected the item like a click. Check for click-to-place."
+                } else {
+                    "Wait for any animation and verify the drop."
+                };
+                return format!(
+                    "Dexter: drag press ({px}, {py}), release ({dx}, {dy}) on {}×{}. {hint}",
+                    size.0, size.1
+                );
+            }
             format!(
                 "Dexter: {} release(s); last press ({px}, {py}) on {}×{}. Verify the result",
                 self.releases, size.0, size.1
             )
+        } else if kind == Kind::Drag {
+            "Dexter: no button press, no drag. Identify the source by color and screen position before retrying.".into()
         } else {
             "Dexter: ended without a button press".into()
         }
@@ -291,6 +348,14 @@ fn distance(a: Position, b: Position, size: (usize, usize)) -> f64 {
     let dx = a.0.abs_diff(b.0) as f64 * size.0 as f64;
     let dy = a.1.abs_diff(b.1) as f64 * size.1 as f64;
     dx.hypot(dy) / 32767.
+}
+
+fn drag_minimum(size: (usize, usize)) -> f64 {
+    (size.0.min(size.1) as f64 * 0.01).max(8.)
+}
+
+fn hid(n: f64) -> u16 {
+    (n * 32767.).round().clamp(1., 32767.) as u16
 }
 
 struct Mouse {
@@ -347,7 +412,8 @@ impl Mouse {
         let (left, right) = match kind {
             Kind::Hover => (0., 0.),
             Kind::RightClick => (0., press),
-            Kind::LeftClick | Kind::DoubleClick | Kind::Drag => (press, 0.),
+            Kind::LeftClick | Kind::DoubleClick => (press, 0.),
+            Kind::Drag => bail!("Drag requires two located endpoints"),
         };
         self.apply([x, y, left, right, 0.], play, out)
     }
@@ -374,7 +440,6 @@ impl Mouse {
             .filter(|(a, b)| (x - a).hypot(y - b) < play.cursor_deadzone)
             .unwrap_or((x, y));
         self.held = Some((x, y));
-        let hid = |n: f64| (n * 32767.).round().clamp(1., 32767.) as u16;
         // A release lands at the last commanded point, not the next move.
         let (x, y) = if out.buttons & !buttons != 0 {
             out.position
@@ -437,7 +502,109 @@ impl Mouse {
 
 pub enum Request<'a> {
     Gesture(&'a Command),
+    Locate(&'a Command),
     Scroll { target: &'a str, ticks: i16 },
+}
+
+// Probe predictions are virtual. Never move the real pointer (which can
+// change a hover-sensitive layout), click, or infer a press from a hover.
+fn locate_row([x, y, left, right, _]: Row, threshold: f64) -> Result<(Position, bool)> {
+    ensure!(
+        [x, y, left, right].iter().all(|v| v.is_finite())
+            && (0.0..=1.0).contains(&x)
+            && (0.0..=1.0).contains(&y),
+        "Invalid drag prediction"
+    );
+    Ok(((hid(x), hid(y)), left.max(right) > threshold))
+}
+
+fn drag_path(from: Position, to: Position, size: (usize, usize)) -> Result<Vec<Position>> {
+    let length = distance(from, to, size);
+    ensure!(length >= drag_minimum(size),
+        "No drag sent: endpoints only {length:.1} px apart. Choose distinct source and destination landmarks");
+    let steps = (length / 24.).ceil().clamp(12., 36.) as usize;
+    Ok((1..=steps)
+        .map(|i| {
+            let lerp = |a: u16, b: u16| {
+                ((a as usize * (steps - i) + b as usize * i + steps / 2) / steps) as u16
+            };
+            (lerp(from.0, to.0), lerp(from.1, to.1))
+        })
+        .collect())
+}
+
+async fn send_positioned(
+    from: Position,
+    destination: Option<Position>,
+    size: (usize, usize),
+    shared: &Shared,
+    sink: &Mutex<Output>,
+    log: &impl Fn(String),
+) -> Result<Outcome> {
+    let (kind, path) = match destination {
+        Some(to) => (Kind::Drag, drag_path(from, to, size)?),
+        None => (Kind::LeftClick, Vec::new()),
+    };
+    let to = destination.unwrap_or(from);
+    let mut gesture = Gesture::new("Positioned gesture");
+    let mut emit = |(x, y): Position, buttons: u8| -> Result<()> {
+        let frame = latest(shared)?;
+        ensure!(
+            (frame.width, frame.height) == size,
+            "Display changed during gesture"
+        );
+        let mut out = sink.lock().unwrap();
+        ensure!(!out.stopped, "Stopped");
+        ensure!(
+            out.buttons == u8::from(gesture.last_press.is_some()),
+            "Pointer state changed during gesture"
+        );
+        out.tx.send(InputEvent::AbsMouse { x, y, buttons })?;
+        gesture.record(out.buttons, buttons, (x, y));
+        if out.buttons != buttons {
+            log(format!(
+                "Pointer ({}, {}) px · left {}",
+                x as usize * size.0 / 32768,
+                y as usize * size.1 / 32768,
+                if buttons == 1 { "down" } else { "up" }
+            ));
+        }
+        out.position = (x, y);
+        out.buttons = buttons;
+        Ok(())
+    };
+    // Let the remote OS observe positioning, press, movement and release
+    // on distinct frames. The caller also releases on timeout/cancellation.
+    let result = async {
+        emit(from, 0)?;
+        tokio::time::sleep(Duration::from_millis(85)).await;
+        emit(from, 1)?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for point in path {
+            emit(point, 1)?;
+            tokio::time::sleep(Duration::from_millis(17)).await;
+        }
+        if destination.is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        emit(to, 0)
+    }
+    .await;
+    if let Err(e) = result {
+        sink.lock().unwrap().release_mouse();
+        return Err(e.context("Gesture interrupted; check current screen"));
+    }
+    ensure!(
+        gesture.last_press == Some(from) && gesture.last_release == Some(to),
+        "Gesture missed its planned endpoints"
+    );
+    Ok(Outcome {
+        report: gesture
+            .report(kind, size)
+            .replacen("Dexter:", "Input sent:", 1),
+        stalled: false,
+        point: Some(from),
+    })
 }
 
 // Wheel direction follows USB HID: positive is up. Keep ticks separate so
@@ -490,6 +657,7 @@ async fn send_wheel(
 pub struct Outcome {
     pub report: String,
     pub stalled: bool,
+    point: Option<Position>,
 }
 
 #[derive(Default)]
@@ -505,8 +673,90 @@ impl Pointer {
         sink: &Mutex<Output>,
         log: &impl Fn(String),
     ) -> Result<Outcome> {
+        if let Request::Gesture(command) = &request {
+            if command.drag_centers {
+                command.validate()?;
+                let [from, to] = command.centers()?;
+                let frame = latest(shared)?;
+                let size = (frame.width, frame.height);
+                Gesture::new(&command.instruction()).check(0, 1, from.1)?;
+                log(format!(
+                    "Planner drag from {:?} to {:?}",
+                    command.target_box.unwrap().0,
+                    command.destination_box.unwrap().0
+                ));
+                return send_positioned(from, Some(to), size, shared, sink, log).await;
+            }
+            if command.gesture == Kind::Drag || command.target_box.is_some() {
+                command.validate()?;
+                let mut endpoints = vec![("source", (*command).clone())];
+                if command.gesture == Kind::Drag {
+                    let [source, drop] = command.drag_endpoints()?;
+                    endpoints = vec![("source", source), ("destination", drop)];
+                }
+                let frame = latest(shared)?;
+                let size = (frame.width, frame.height);
+                let scene = crate::progress::Scene::sample(&frame);
+                let mut points = [(0, 0); 2];
+                for (i, (role, endpoint)) in endpoints.iter().enumerate() {
+                    log(format!(
+                        "Locate {role} (preview only): {}{}",
+                        endpoint.instruction(),
+                        endpoint
+                            .target_box
+                            .map(|area| format!(" · focus {:?}", area.0))
+                            .unwrap_or_default()
+                    ));
+                    let result = self
+                        .predict(server, Request::Locate(endpoint), shared, sink, log)
+                        .await?;
+                    let Some(point) = result.point else {
+                        return Ok(Outcome {
+                            report: format!("No input sent: {role} could not be located. Check the focus box or change the landmark."),
+                            stalled: true,
+                            point: None,
+                        });
+                    };
+                    let current = latest(shared)?;
+                    ensure!(
+                        (current.width, current.height) == size && scene.same_layout(&current),
+                        "No input sent: screen changed while locating {role}"
+                    );
+                    points[i] = point;
+                    log(format!(
+                        "Located {role} at ({}, {}) px",
+                        point.0 as usize * size.0 / 32768,
+                        point.1 as usize * size.1 / 32768
+                    ));
+                }
+                let drop = (command.gesture == Kind::Drag).then_some(points[1]);
+                return send_positioned(points[0], drop, size, shared, sink, log).await;
+            }
+        }
+        self.predict(server, request, shared, sink, log).await
+    }
+
+    async fn predict(
+        &mut self,
+        server: &Server,
+        request: Request<'_>,
+        shared: &Shared,
+        sink: &Mutex<Output>,
+        log: &impl Fn(String),
+    ) -> Result<Outcome> {
+        let locating = matches!(request, Request::Locate(_));
+        let focus = match &request {
+            Request::Locate(cmd) => cmd.target_box,
+            _ => None,
+        };
+        let mut virtual_pos = if focus.is_some() {
+            (16384, 16384)
+        } else {
+            sink.lock().unwrap().position
+        };
+        let mut point = None;
         let (prompt, wheel, kind, region) = match request {
-            Request::Gesture(command) => {
+            Request::Gesture(command) | Request::Locate(command) => {
                 (command.instruction(), None, command.gesture, command.region)
             }
             Request::Scroll { target, ticks } => (
@@ -518,7 +768,7 @@ impl Pointer {
         };
         let mut frame = latest(shared)?;
         let size = (frame.width, frame.height);
-        let mut image = jpeg(&frame)?;
+        let mut image = preview_jpeg(&frame, focus)?;
         // Take ownership until clean session_end. A timeout or protocol error
         // discards the connection rather than reusing an uncertain session.
         let (mut ws, cfg) = if let Some((ws, cfg, _)) =
@@ -601,7 +851,11 @@ impl Pointer {
                     log(format!("{} actions · {:.1} ms inference · {} ms round trip · {}",a.rows.len(),a.inference_ms,sent.elapsed().as_millis(),a.step_status));
                     match a.step_status.as_str() {
                         "complete" => complete = true,
-                        "impossible" => return Ok(Outcome {report:format!("Dexter: impossible. {}", mouse.gesture.report(size)), stalled:false}),
+                        "impossible" => return Ok(Outcome {
+                            report: format!("Dexter: impossible. {}", mouse.gesture.report(kind, size)),
+                            stalled: true,
+                            point: None,
+                        }),
                         "none" => (),
                         _ => bail!("Unknown step status"),
                     }
@@ -627,7 +881,21 @@ impl Pointer {
                         }
                     }
                     let next=queue.pop_front();
-                    let (state, command) = {
+                    let (state, command) = if locating {
+                        if let Some((row,_))=next {
+                            let (pos,press)=locate_row(row,play.button_threshold)?;
+                            if press {
+                                let pos = if let Some(area)=focus {area.unproject(pos)?} else {pos};
+                                ensure!(region.is_none_or(|r| r.contains(pos.0,pos.1)),"No input sent: predicted source outside requested region");
+                                mouse.gesture.check(0,1,pos.1)?;
+                                point=Some(pos);
+                                break;
+                            }
+                            mouse.advanced |= distance(virtual_pos,pos,size)>=4.;
+                            virtual_pos=pos;
+                        }
+                        ([virtual_pos.0 as f64/32767.,virtual_pos.1 as f64/32767.,0.,0.,0.],None)
+                    } else {
                         let mut out = sink.lock().unwrap();
                         let action = next.map(|(row,_)| mouse.play_row(kind,row, &play, &mut out)).transpose()?;
                         let (x, y) = out.position;
@@ -646,7 +914,7 @@ impl Pointer {
                     }
                     if !Arc::ptr_eq(&current,&frame) {
                         frame = current;
-                        image = jpeg(&frame)?;
+                        image = preview_jpeg(&frame,focus)?;
                     }
                     let request = !complete && pending.is_none() && frame_id >= next_request;
                     if request { pending = Some((frame_id,Instant::now())); }
@@ -655,7 +923,9 @@ impl Pointer {
                 }
             }
         }
-        sink.lock().unwrap().release_mouse();
+        if !locating {
+            sink.lock().unwrap().release_mouse();
+        }
         send(&mut ws, &json!({"type":"session_end","session_id":id})).await?;
         loop {
             let msg = receive(&mut ws).await?;
@@ -671,30 +941,136 @@ impl Pointer {
             );
         }
         self.connection = Some((ws, cfg, size));
+        if locating {
+            return Ok(Outcome {
+                report: String::new(),
+                stalled: point.is_none(),
+                point,
+            });
+        }
         if let Some(ticks) = wheel {
             if complete && !stalled {
                 let report = send_wheel(ticks, size, shared, sink).await?;
                 return Ok(Outcome {
                     report,
                     stalled: false,
+                    point: None,
                 });
             }
             return Ok(Outcome {
                 report: "Dexter could not position the pointer. No wheel ticks sent.".into(),
                 stalled: true,
+                point: None,
             });
         }
-        let mut report = mouse.gesture.report(size);
+        let mut report = mouse.gesture.report(kind, size);
         if stalled {
             report = format!("Dexter stalled after {} predictions. {report} Check the screen; try keyboard navigation or a shorter target description.",mouse.batches);
         }
-        Ok(Outcome { report, stalled })
+        stalled |= kind != Kind::Hover && !mouse.gesture.done();
+        Ok(Outcome {
+            report,
+            stalled,
+            point: mouse.gesture.last_press,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drag_fixture() -> (Shared, Mutex<Output>, mpsc::UnboundedReceiver<InputEvent>) {
+        let shared = Shared::new();
+        shared.connected.store(true, Ordering::Relaxed);
+        *shared.frame.lock().unwrap() = Some(Arc::new(VideoFrame {
+            width: 96,
+            height: 54,
+            rgba: vec![0; 96 * 54 * 4],
+            decoded_at: Instant::now(),
+        }));
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            shared,
+            Mutex::new(Output {
+                key_down: false,
+                tx,
+                position: (1, 1),
+                buttons: 0,
+                stopped: false,
+            }),
+            rx,
+        )
+    }
+
+    #[test]
+    fn drag_requires_two_distinct_valid_predictions() {
+        assert!(!locate_row([0.5, 0.5, 0., 0., 0.], 0.5).unwrap().1);
+        assert!(locate_row([f64::NAN, 0.5, 1., 0., 0.], 0.5).is_err());
+        let point = |x, y| {
+            locate_row([x / 1920., y / 1080., 1., 0., 0.], 0.5)
+                .unwrap()
+                .0
+        };
+        // Previously a 7 px displacement within the hand was reported as a drop.
+        assert!(drag_path(point(1000., 1017.), point(994., 1021.), (1920, 1080)).is_err());
+    }
+
+    #[tokio::test]
+    async fn drag_holds_to_destination_and_releases_once() {
+        let (shared, sink, mut rx) = drag_fixture();
+        let (a, b) = ((28000, 29000), (12200, 5500));
+        let result = send_positioned(a, Some(b), (96, 54), &shared, &sink, &|_| {})
+            .await
+            .unwrap();
+        assert!(!result.stalled);
+        let mut reports = Vec::new();
+        while let Ok(InputEvent::AbsMouse { x, y, buttons }) = rx.try_recv() {
+            reports.push(((x, y), buttons));
+        }
+        assert_eq!(&reports[..2], &[(a, 0), (a, 1)]);
+        assert_eq!(&reports[reports.len() - 2..], &[(b, 1), (b, 0)]);
+        assert!(reports.len() >= 15);
+        assert!(reports[1..reports.len() - 1]
+            .windows(2)
+            .all(|pair| pair[0].1 == 1
+                && pair[0].0 .0 >= pair[1].0 .0
+                && pair[0].0 .1 >= pair[1].0 .1));
+    }
+
+    #[tokio::test]
+    async fn stop_during_drag_prevents_further_movement() {
+        let (shared, sink, mut rx) = drag_fixture();
+        let stop = async {
+            while let Some(event) = rx.recv().await {
+                if matches!(event, InputEvent::AbsMouse { buttons: 1, .. }) {
+                    sink.lock().unwrap().stop();
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(
+            send_positioned(
+                (123, 234),
+                Some((22000, 18000)),
+                (96, 54),
+                &shared,
+                &sink,
+                &|_| {}
+            ),
+            stop
+        );
+        assert!(result.is_err());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::AbsMouse {
+                x: 123,
+                y: 234,
+                buttons: 0
+            })
+        ));
+        assert!(rx.is_empty());
+    }
 
     #[test]
     fn cancellation_releases_keyboard_and_blocks_late_input() {
@@ -811,6 +1187,32 @@ mod tests {
             assert!(gesture.done());
             assert!(gesture.check(0, 1, 100).is_err());
         }
+    }
+
+    #[test]
+    fn drag_feedback_distinguishes_hover_click_and_drop() {
+        let size = (1920, 1080);
+        let mut gesture = Gesture::new("Drag the green glowing card at the bottom to the board");
+        gesture.record(0, 0, (16000, 25250));
+        assert!(gesture.report(Kind::Drag, size).contains("no button press"));
+        let card = (15787, 30100);
+        gesture.record(0, 1, card);
+        assert!(gesture.report(Kind::Drag, size).contains("interrupted"));
+        gesture.record(1, 0, card);
+        let report = gesture.report(Kind::Drag, size);
+        assert!(report.contains("press (925, 992), release (925, 992)"));
+        assert!(report.contains("click-to-place"));
+        assert!(!gesture
+            .report(Kind::LeftClick, size)
+            .contains("click-to-place"));
+
+        let mut drag = Gesture::new("Drag the card to the board");
+        drag.record(0, 1, card);
+        drag.record(1, 1, (16384, 18432));
+        drag.record(1, 0, (16384, 18432));
+        let report = drag.report(Kind::Drag, size);
+        assert!(report.contains("press (925, 992), release (960, 607)"));
+        assert!(!report.contains("click-to-place"));
     }
 
     #[test]
@@ -952,6 +1354,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "uses the configured Dexter server with a synthetic image and no JetKVM"]
     async fn live_inference() -> Result<()> {
+        synthetic_pointer(false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the configured Dexter server with two synthetic targets and no JetKVM"]
+    async fn live_focused_drag() -> Result<()> {
+        synthetic_pointer(true).await
+    }
+
+    async fn synthetic_pointer(drag: bool) -> Result<()> {
         let config = crate::config::Config::load(std::path::Path::new("config.toml"))?;
         let shared = Arc::new(Shared::new());
         shared.connected.store(true, Ordering::Relaxed);
@@ -960,6 +1372,14 @@ mod tests {
             for x in 820..980 {
                 let i = (y * 1280 + x) * 4;
                 rgba[i..i + 4].copy_from_slice(&[0, 60, 220, 255]);
+            }
+        }
+        if drag {
+            for y in 490..590 {
+                for x in 700..820 {
+                    let i = (y * 1280 + x) * 4;
+                    rgba[i..i + 4].copy_from_slice(&[255, 120, 0, 255]);
+                }
             }
         }
         let refresh = || {
@@ -981,17 +1401,55 @@ mod tests {
         });
         let mut pointer = Pointer::default();
         let server = Server::from(&config);
-        let command = Command {
-            gesture: Kind::LeftClick,
-            target: "the blue button".into(),
-            label: None,
-            region: Some(Region::UpperRight),
-            destination: None,
+        let command = if drag {
+            Command {
+                drag_centers: false,
+                gesture: Kind::Drag,
+                target: "orange button".into(),
+                region: Some(Region::Bottom),
+                target_box: Some(Focus([545, 680, 645, 825])),
+                destination: Some("blue button".into()),
+                destination_box: Some(Focus([635, 190, 770, 295])),
+                animated: false,
+                label: None,
+            }
+        } else {
+            Command {
+                drag_centers: false,
+                target_box: None,
+                destination_box: None,
+                animated: false,
+                gesture: Kind::LeftClick,
+                target: "the blue button".into(),
+                label: None,
+                region: Some(Region::UpperRight),
+                destination: None,
+            }
         };
         let result = tokio::select! {
             res=tokio::time::timeout(Duration::from_secs(45),pointer.run(&server,Request::Gesture(&command),&shared,&sink,&|line|println!("{line}"))) => res??,
             _=async {loop {refresh();tokio::time::sleep(Duration::from_millis(200)).await;}}=>unreachable!(),
         };
+        if drag {
+            ensure!(!result.stalled, "{}", result.report);
+            let mut reports = Vec::new();
+            while let Ok(InputEvent::AbsMouse { x, y, buttons }) = rx.try_recv() {
+                reports.push((x as usize * 1280 / 32768, y as usize * 720 / 32768, buttons));
+            }
+            ensure!(
+                matches!(reports.get(1), Some((700..=819, 490..=589, 1))),
+                "Missed source: {reports:?}"
+            );
+            ensure!(
+                matches!(reports.last(), Some((820..=979, 140..=209, 0))),
+                "Missed destination: {reports:?}"
+            );
+            ensure!(
+                reports[0].2 == 0 && reports[1..reports.len() - 1].iter().all(|p| p.2 == 1),
+                "Unexpected preview input or early release"
+            );
+            return Ok(());
+        }
         let done = !result.stalled && result.report.starts_with("Dexter: 1 release");
         let mut clicked = false;
         while let Ok(event) = rx.try_recv() {

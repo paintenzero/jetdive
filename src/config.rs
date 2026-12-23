@@ -12,11 +12,11 @@ pub struct Config {
     pub dexter_api_key: String,
     pub llm_base_url: String,
     pub llm_api_key: String,
+    pub tavily_api_key: String,
     pub llm_model: String,
     pub llm_input_usd_per_million: Option<f64>,
     pub llm_output_usd_per_million: Option<f64>,
     pub agent_max_steps: usize,
-    pub agent_timeout_seconds: u64,
     pub agent_screenshot_width: u32,
     pub agent_settle_ms: u64,
     /// Password of the local web interface. Empty if no password is set.
@@ -36,11 +36,11 @@ impl Default for Config {
             dexter_api_key: String::new(),
             llm_base_url: "https://openrouter.ai/api/v1".into(),
             llm_api_key: String::new(),
+            tavily_api_key: String::new(),
             llm_model: "meta/muse-ember-1.1".into(),
             llm_input_usd_per_million: None,
             llm_output_usd_per_million: None,
             agent_max_steps: 50,
-            agent_timeout_seconds: 300,
             agent_screenshot_width: 1440,
             agent_settle_ms: 450,
             password: String::new(),
@@ -64,6 +64,9 @@ impl Config {
         }
         if let Ok(key) = std::env::var("LLM_API_KEY") {
             cfg.llm_api_key = key;
+        }
+        if let Ok(key) = std::env::var("TAVILY_API_KEY") {
+            cfg.tavily_api_key = key;
         }
         cfg.url = cfg.url.trim_end_matches('/').to_string();
         if !(cfg.url.starts_with("http://") || cfg.url.starts_with("https://")) {

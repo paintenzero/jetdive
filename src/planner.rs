@@ -8,10 +8,18 @@ fn tool(name: &str, description: &str, field: &str, schema: Value) -> Value {
         (field):schema
     },"required":["goal",field],"additionalProperties":false});
     if name == "mouse" {
+        parameters["properties"]["drag_centers"] = json!({"type":"boolean","description":"Explicit alternative for drag only. Send a straight drag between two tight nonoverlapping visible target_box and destination_box centers without Dexter. Only for clearly identified objects after a missed location. Default false."});
+        for (field, role) in [
+            ("target_box", "left_click target or drag source"),
+            ("destination_box", "drag destination"),
+        ] {
+            parameters["properties"][field] = json!({"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000},"description":format!("Zoom Dexter onto the {role}. Tight visible bounds [left,top,right,bottom] in thousandths of screen width and height from top left. Use for small or ambiguous targets.")});
+        }
+        parameters["properties"]["animated"] = json!({"type":"boolean","description":"Set true when a click starts an animation, combat, a turn change or a transition. Waits at least 2.2 seconds before observing."});
         parameters["properties"]["gesture"] = json!({"type":"string","enum":["left_click","right_click","double_click","hover","drag"],"description":"One physical gesture. Right click means the right mouse button, not the right side of the screen."});
         parameters["properties"]["label"] = json!({"type":"string","maxLength":80,"description":"Exact text printed on the control, without surrounding quotes. Omit for unlabeled objects. Example: Apply"});
         parameters["properties"]["region"] = json!({"type":"string","enum":["left","right","top","bottom","upper_left","upper_right","lower_left","lower_right"],"description":"Screen direction of the target. Use for movement in a scene; omit for controls or targets near the center."});
-        parameters["properties"]["destination"] = json!({"type":"string","maxLength":72,"description":"Short visible drop target only for drag. Example: blue folder"});
+        parameters["properties"]["destination"] = json!({"type":"string","maxLength":72,"description":"Drag only. Independently located drop surface or object. Use a short visual landmark, e.g. empty tan area just below center. Region describes the source."});
         parameters["required"] = json!(["goal", "gesture", "target"]);
     }
     if name == "scroll" {
@@ -27,9 +35,9 @@ fn tool(name: &str, description: &str, field: &str, schema: Value) -> Value {
     json!({"type":"function","function":{"name":name,"description":description,"parameters":parameters}})
 }
 
-pub fn tools() -> Value {
+pub fn tools(web: &crate::tavily::Research<'_>) -> Vec<Value> {
     let string = json!({"type":"string"});
-    json!([
+    let mut tools = vec![
         tool(
             "keys",
             "Press a sequence of keys or chords, e.g. [\"Ctrl+S\"].",
@@ -72,10 +80,27 @@ pub fn tools() -> Value {
             "summary",
             string
         ),
-    ])
+    ];
+    if web.can_search() {
+        tools.push(tool(
+            "web_search",
+            "Search Tavily for public game mechanics, guides, tactics, builds or patch notes. Returns numbered sources and snippets.",
+            "query",
+            json!({"type":"string","minLength":1,"maxLength":crate::tavily::MAX_QUERY,"description":"Public search terms only. No private details, URLs or screen text containing identifiers."})
+        ));
+    }
+    if web.can_read() {
+        tools.push(tool(
+            "web_read",
+            "Read relevant passages from one web_search result via Tavily. Use the source_id in the current web data.",
+            "source_id",
+            json!({"type":"integer","minimum":1})
+        ));
+    }
+    tools
 }
 
-pub fn action(reply: &Value) -> Result<Value> {
+pub fn action(reply: &Value, offered: &[Value]) -> Result<Value> {
     let choice = &reply["choices"][0];
     let finish = choice["finish_reason"].as_str().unwrap_or("unspecified");
     ensure!(
@@ -97,11 +122,8 @@ pub fn action(reply: &Value) -> Result<Value> {
     let function = &calls[0]["function"];
     let name = function["name"].as_str().context("Missing tool name")?;
     ensure!(
-        matches!(
-            name,
-            "keys" | "type" | "mouse" | "scroll" | "wait" | "finish" | "blocked"
-        ),
-        "Unknown tool name"
+        offered.iter().any(|tool| tool["function"]["name"] == name),
+        "Unknown or unavailable tool"
     );
     // OpenAI encodes arguments as a string. Some compatible servers return
     // the already-decoded object. Never inspect message.content or reasoning.
@@ -124,19 +146,20 @@ mod tests {
     use super::*;
     #[test]
     fn only_a_single_native_call_can_execute() {
+        let offered = tools(&crate::tavily::Research::new(""));
         let call = json!({"type":"function","function":{"name":"mouse","arguments":r#"{"goal":"Open","gesture":"left_click","target":"Play button"}"#}});
         let mut reply = json!({"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[call]}}]});
-        assert_eq!(action(&reply).unwrap()["action"], "mouse");
+        assert_eq!(action(&reply, &offered).unwrap()["action"], "mouse");
         reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
             json!({"action":"keys"});
-        assert!(action(&reply).is_err());
+        assert!(action(&reply, &offered).is_err());
         reply["choices"][0]["message"]["tool_calls"] = json!([call, call]);
-        assert!(action(&reply).is_err());
+        assert!(action(&reply, &offered).is_err());
         reply["choices"][0]["message"] =
             json!({"content":r#"{"goal":"open","action":"keys","keys":["Enter"]}"#});
-        assert!(action(&reply).is_err());
+        assert!(action(&reply, &offered).is_err());
         reply["choices"][0]["message"]["tool_calls"] = json!([call]);
         reply["choices"][0]["finish_reason"] = json!("length");
-        assert!(action(&reply).is_err());
+        assert!(action(&reply, &offered).is_err());
     }
 }

@@ -34,6 +34,7 @@ pub struct RemoteApp {
     position: dexter::Position,
     config: Config,
     ai: bool,
+    web: bool,
     prompt: String,
     job: Option<dexter::Job>,
     journal: Journal,
@@ -61,6 +62,7 @@ impl RemoteApp {
             last_pointer: None,
             scroll_acc: 0.0,
             position: (16384, 16384),
+            web: !config.tavily_api_key.trim().is_empty(),
             config,
             ai: false,
             prompt: String::new(),
@@ -154,6 +156,16 @@ impl RemoteApp {
                         })
                         .clicked();
                     let running = self.job.is_some();
+                    if self.ai {
+                        let configured = !self.config.tavily_api_key.trim().is_empty();
+                        ui.add_enabled(configured && !running, egui::Checkbox::new(&mut self.web, "Web"))
+                            .on_hover_text("Allow the planner to send public search queries and read results via Tavily. Up to six requests per task. Tavily charges separately.")
+                            .on_disabled_hover_text(if configured {
+                                "Web access can be changed between tasks."
+                            } else {
+                                "Set tavily_api_key in config.toml or TAVILY_API_KEY and restart to enable web research."
+                            });
+                    }
                     let width = (ui.available_width() - 68.).max(40.);
                     let edit = ui.add_enabled(
                         self.ai && !running,
@@ -180,6 +192,7 @@ impl RemoteApp {
                             let prompt = self.prompt.trim().to_owned();
                             let task = agent::Task::new(
                                 &self.config,
+                                self.web,
                                 prompt.clone(),
                                 &self.journal.history,
                             );
@@ -222,7 +235,22 @@ impl RemoteApp {
                     self.prompt.clear();
                     self.note("Session opened");
                 }
-                ui.strong("Events · UTC");
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Events · Local time");
+                    if ui
+                        .small_button("Copy log")
+                        .on_hover_text("Copy all loaded events for this session (up to 500)")
+                        .clicked()
+                    {
+                        let lines = self
+                            .journal
+                            .events
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>();
+                        ui.ctx().copy_text(lines.join("\n"));
+                    }
+                });
                 if let Some(job) = &self.job {
                     ui.label(format!(
                         "Agent running · {:.1} s",
@@ -233,12 +261,14 @@ impl RemoteApp {
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for (ts, line) in &self.journal.events {
-                            let (h, m, s, ms) = ts.to_hms_milli();
-                            ui.add(
-                                egui::Label::new(format!("{h:02}:{m:02}:{s:02}.{ms:03}  {line}"))
-                                    .wrap(),
-                            );
+                        for line in &self.journal.events {
+                            ui.add(egui::Label::new(line).wrap().selectable(true))
+                                .context_menu(|ui| {
+                                    if ui.button("Copy event").clicked() {
+                                        ui.ctx().copy_text(line.clone());
+                                        ui.close();
+                                    }
+                                });
                         }
                     });
             });
@@ -253,6 +283,10 @@ impl RemoteApp {
 }
 
 impl eframe::App for RemoteApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let status = self.shared.status.lock().unwrap().clone();
@@ -292,6 +326,21 @@ impl eframe::App for RemoteApp {
                 } else {
                     "Direct control"
                 });
+                ui.separator();
+                let audio = &self.shared.audio;
+                let (label, description) = audio.status();
+                let mut sound = !audio.muted.load(Ordering::Relaxed);
+                if connected && audio.can_enable() {
+                    if ui.small_button(label).on_hover_text(description).clicked() {
+                        let _ = self.input_tx.send(InputEvent::EnableAudio);
+                    }
+                } else if ui
+                    .checkbox(&mut sound, label)
+                    .on_hover_text(description)
+                    .changed()
+                {
+                    audio.muted.store(!sound, Ordering::Relaxed);
+                }
                 ui.separator();
                 if live {
                     ui.colored_label(Color32::from_rgb(90, 200, 90), "Connected");
@@ -390,11 +439,22 @@ impl eframe::App for RemoteApp {
         // Send local keyboard and mouse events to the remote computer.
         let events = ctx.input(|i| i.events.clone());
         if !events.is_empty() {
-            tracing::debug!(events = ?events, "ui input events");
+            tracing::debug!(count = events.len(), "ui input events");
         }
 
+        // Keep local selection shortcuts (including Cmd on macOS) off the KVM.
+        // Always allow releases for keys already held on the remote computer.
+        let selecting = ctx
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
         for event in events {
             match event {
+                Event::Key { .. } | Event::ModifiersChanged(_)
+                    if selecting && self.held_keys.is_empty() && self.modifiers == 0 =>
+                {
+                    continue
+                }
                 Event::Key {
                     key,
                     pressed,

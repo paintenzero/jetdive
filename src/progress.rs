@@ -3,9 +3,9 @@
 use crate::jetkvm::VideoFrame;
 use std::collections::VecDeque;
 
-struct Scene(Vec<[u8; 3]>);
+pub(crate) struct Scene(Vec<[u8; 3]>);
 impl Scene {
-    fn sample(frame: &VideoFrame) -> Self {
+    pub(crate) fn sample(frame: &VideoFrame) -> Self {
         let mut points = Vec::with_capacity(96 * 54);
         for row in 0..54 {
             let y = (2 * row + 1) * frame.height / 108;
@@ -18,7 +18,7 @@ impl Scene {
         Self(points)
     }
 
-    fn similar(&self, other: &Self) -> bool {
+    fn changed_percent(&self, other: &Self) -> f64 {
         // Ignore small compression changes, the pointer and the clock.
         let differences = self
             .0
@@ -26,7 +26,15 @@ impl Scene {
             .zip(&other.0)
             .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 30))
             .count();
-        differences * 100 <= self.0.len() * 2
+        differences as f64 * 100. / self.0.len() as f64
+    }
+
+    fn similar(&self, other: &Self) -> bool {
+        self.changed_percent(other) <= 2.
+    }
+
+    pub(crate) fn same_layout(&self, frame: &VideoFrame) -> bool {
+        self.changed_percent(&Self::sample(frame)) <= 8.
     }
 }
 
@@ -34,6 +42,7 @@ struct Turn {
     action: String,
     before: Scene,
     step: usize,
+    ineffective: bool,
 }
 
 #[derive(Default)]
@@ -50,6 +59,19 @@ impl Progress {
         let len = self.turns.len();
         let same = |t: &Turn| t.action == action && t.before.similar(&before);
         let repeated = self.turns.iter().rev().take(8).filter(|t| same(t)).count() >= 2;
+        // A reworded click is still a click. Only count consecutive attempts
+        // with no visible effect, so selecting an item can precede placing it.
+        let method = |s: &str| {
+            s.split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        let same_method = action.starts_with("mouse:")
+            && len >= 2
+            && self.turns.iter().rev().take(2).all(|t| {
+                t.ineffective && t.before.similar(&before) && method(&t.action) == method(&action)
+            });
         let cycle = (2..=6).any(|period| {
             if len + 1 < period * 2 || !same(&self.turns[len - period]) {
                 return false;
@@ -60,7 +82,7 @@ impl Progress {
                 a.action == b.action && a.before.similar(&b.before)
             })
         });
-        if repeated || cycle {
+        if repeated || cycle || same_method {
             self.refusals += 1;
             return Err(format!("Step {step} NOT sent: that action repeats a failed path on the same screen. Choose a different method, not a rewording. If Start is open, type the application name now instead of clicking a pinned icon or pressing Win. If no alternative exists, report blocked."));
         }
@@ -71,6 +93,7 @@ impl Progress {
             action,
             before,
             step,
+            ineffective: false,
         });
         Ok(())
     }
@@ -78,10 +101,11 @@ impl Progress {
         self.refusals >= 3
     }
 
-    pub fn feedback(&self, frame: &VideoFrame) -> Option<String> {
+    pub fn feedback(&mut self, frame: &VideoFrame) -> Option<String> {
         let after = Scene::sample(frame);
-        let last = self.turns.back()?;
+        let last = self.turns.back_mut()?;
         if last.before.similar(&after) {
+            last.ineffective = true;
             return Some("No substantial visual change. Check the target; wait if loading, otherwise try a different method.".into());
         }
         self.turns.iter().rev().skip(1).find(|turn|turn.before.similar(&after))
@@ -100,6 +124,24 @@ mod tests {
             decoded_at: std::time::Instant::now(),
         }
     }
+    #[test]
+    fn rewording_two_ineffective_clicks_requires_a_new_method() {
+        let mut p = Progress::default();
+        let frame = screen(20);
+        for (i, label) in ["green card", "first card"].iter().enumerate() {
+            p.admit(i, format!("mouse:click the {label}"), &frame)
+                .unwrap();
+            p.feedback(&frame);
+        }
+        assert!(p
+            .admit(3, "mouse:click the glowing card".into(), &frame)
+            .is_err());
+        assert!(p
+            .admit(4, "mouse:drag the card to the board".into(), &frame)
+            .is_ok());
+        assert!(!Scene::sample(&frame).same_layout(&screen(200)));
+    }
+
     #[test]
     fn start_menu_loop_replans_before_second_click() {
         let mut p = Progress::default();

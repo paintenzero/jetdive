@@ -1,6 +1,7 @@
-//! JetKVM connection: WebRTC signaling, video track decoding and the "rpc"
+//! JetKVM connection: WebRTC signaling, audio and video playback and the "rpc"
 //! data channel used for keyboard and mouse reports.
 
+use crate::audio::{Audio, G722, PCMU};
 use crate::config::Config;
 use crate::video::Receiver;
 use anyhow::{anyhow, bail, Context, Result};
@@ -70,6 +71,7 @@ fn needs_reconnect(age: Option<Duration>, connected_for: Duration) -> bool {
 
 /// State shared between the WebRTC worker thread and the GUI.
 pub struct Shared {
+    pub audio: Arc<Audio>,
     pub frame: Mutex<Option<Arc<VideoFrame>>>,
     pub frame_gen: AtomicU64,
     pub video_diagnostic: Mutex<Option<String>>,
@@ -93,6 +95,7 @@ impl Shared {
 
     pub fn new() -> Self {
         Self {
+            audio: Arc::default(),
             frame: Mutex::new(None),
             frame_gen: AtomicU64::new(0),
             video_diagnostic: Mutex::default(),
@@ -111,6 +114,7 @@ fn set_status(shared: &Shared, ctx: &egui::Context, text: impl Into<String>) {
 /// Input events that the GUI sends to the JetKVM data channel.
 #[derive(Debug, Clone)]
 pub enum InputEvent {
+    EnableAudio,
     Keyboard { modifier: u8, keys: Vec<u8> },
     AbsMouse { x: u16, y: u16, buttons: u8 },
     Wheel { x: i16, y: i16 },
@@ -123,7 +127,8 @@ type Ws =
 struct PcHandler {
     gather_done: watch::Sender<bool>,
     state: watch::Sender<Option<RTCPeerConnectionState>>,
-    track_tx: mpsc::UnboundedSender<Arc<dyn TrackRemote>>,
+    video_tx: mpsc::UnboundedSender<Arc<dyn TrackRemote>>,
+    audio_tx: mpsc::UnboundedSender<Arc<dyn TrackRemote>>,
 }
 
 #[async_trait]
@@ -140,7 +145,14 @@ impl PeerConnectionEventHandler for PcHandler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        let _ = self.track_tx.send(track);
+        let kind = track.kind().await;
+        tracing::debug!("Received {kind:?} track");
+        let tx = match kind {
+            RtpCodecKind::Video => &self.video_tx,
+            RtpCodecKind::Audio => &self.audio_tx,
+            _ => return,
+        };
+        let _ = tx.send(track);
     }
 }
 
@@ -231,7 +243,7 @@ async fn run_connection(
         }
     }
 
-    // Only H.264 is offered. If H.265 were offered, JetKVM would prefer it.
+    // Only H.264 is offered for video. Otherwise JetKVM would prefer H.265.
     let mut media: WebrtcMediaEngine = MediaEngine::default();
     let feedback = vec![
         RTCPFeedback {
@@ -266,15 +278,30 @@ async fn run_connection(
         },
         RtpCodecKind::Video,
     )?;
+    for (payload_type, mime) in [(G722, "audio/G722"), (PCMU, "audio/PCMU")] {
+        media.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: mime.into(),
+                    clock_rate: 8000,
+                    ..Default::default()
+                },
+                payload_type,
+            },
+            RtpCodecKind::Audio,
+        )?;
+    }
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
 
     let (gather_tx, mut gather_rx) = watch::channel(false);
     let (state_tx, mut state_rx) = watch::channel(None);
-    let (track_tx, mut track_rx) = mpsc::unbounded_channel();
+    let (video_tx, mut video_rx) = mpsc::unbounded_channel();
+    let (audio_tx, mut audio_rx) = mpsc::unbounded_channel();
     let handler = Arc::new(PcHandler {
         gather_done: gather_tx,
         state: state_tx,
-        track_tx,
+        video_tx,
+        audio_tx,
     });
 
     // A 1080p IDR can arrive as hundreds of UDP datagrams in a single burst.
@@ -309,16 +336,18 @@ async fn run_connection(
         .create_data_channel("rpc", None)
         .await
         .context("create rpc data channel")?;
-    pc.add_transceiver_from_kind(
-        RtpCodecKind::Video,
-        Some(RTCRtpTransceiverInit {
-            direction: RTCRtpTransceiverDirection::Recvonly,
-            streams: vec![],
-            send_encodings: vec![],
-        }),
-    )
-    .await
-    .context("add receive-only video transceiver")?;
+    for kind in [RtpCodecKind::Video, RtpCodecKind::Audio] {
+        pc.add_transceiver_from_kind(
+            kind,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                streams: vec![],
+                send_encodings: vec![],
+            }),
+        )
+        .await
+        .with_context(|| format!("add receive-only {kind:?} transceiver"))?;
+    }
 
     // Create the offer and wait for local ICE gathering to finish (no trickle ICE).
     let offer = pc.create_offer(None).await.context("create offer")?;
@@ -384,6 +413,10 @@ async fn run_connection(
         })
     });
 
+    if let Some(answer) = pc.remote_description().await {
+        shared.audio.negotiated(&answer.sdp);
+    }
+
     // Start video decoding as soon as the device sends its video track.
     let stats = Arc::new(VideoStats::default());
     let mut video_task = {
@@ -391,7 +424,7 @@ async fn run_connection(
         let shared = shared.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let track = track_rx
+            let track = video_rx
                 .recv()
                 .await
                 .context("video track channel closed")?;
@@ -438,9 +471,29 @@ async fn run_connection(
     let mut hdmi_resumed = None;
     let mut last_packets = 0;
     let mut rpc_id: u64 = 0;
+    // Older firmware may ignore these read-only diagnostics. Never block
+    // session startup waiting for an audio configuration response.
+    for (id, method) in [
+        ("usb-audio", "getUsbDevices"),
+        ("stream-audio", "getAudioConfig"),
+    ] {
+        let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}});
+        if let Err(e) = rpc.send_text(&request.to_string()).await {
+            tracing::debug!("Audio status unavailable: {e}");
+        }
+    }
 
+    // CoreAudio streams are thread-bound. Poll on the connection worker so
+    // playback stays on that thread and is dropped with this connection.
+    let mut audio = Box::pin(async {
+        while let Some(track) = audio_rx.recv().await {
+            shared.audio.clone().receive(track).await;
+        }
+    });
+    let mut audio_open = true;
     let result: Result<()> = loop {
         tokio::select! {
+            _ = &mut audio, if audio_open => audio_open = false,
             ended = &mut video_task => {
                 break Err(match ended {
                     Ok(Ok(())) => anyhow!("video track ended"),
@@ -485,6 +538,13 @@ async fn run_connection(
                     Some(DataChannelEvent::OnClose) | None => break Err(anyhow!("data channel closed")),
                     Some(DataChannelEvent::OnMessage(msg)) => {
                         if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&msg.data) {
+                            if event["id"].is_string() {
+                                shared.audio.configuration(&event);
+                                if event["id"] == "enable-audio" && event["error"].is_null() {
+                                    let query = serde_json::json!({"jsonrpc":"2.0","id":"stream-audio","method":"getAudioConfig","params":{}});
+                                    let _ = rpc.send_text(&query.to_string()).await;
+                                }
+                            }
                             if event["method"] == "videoInputState" {
                                 let input = &event["params"];
                                 if let Some(ready) = input["ready"].as_bool() {
@@ -520,11 +580,13 @@ async fn run_connection(
                     InputEvent::Wheel { x, y } => {
                         ("wheelReport", serde_json::json!({"wheelY": y, "wheelX": x}))
                     }
+                    InputEvent::EnableAudio => ("setAudioConfig", serde_json::json!({"params":{"enabled":true}})),
                 };
+                let id = if matches!(event, InputEvent::EnableAudio) { serde_json::json!("enable-audio") } else { serde_json::json!(rpc_id) };
                 tracing::debug!("send input: {method} {params}");
                 let request = serde_json::json!({
                     "jsonrpc": "2.0",
-                    "id": rpc_id,
+                    "id": id,
                     "method": method,
                     "params": params,
                 });
@@ -543,6 +605,8 @@ async fn run_connection(
         task.abort();
     }
     shared.connected.store(false, Ordering::Relaxed);
+    drop(audio);
+    shared.audio.reset();
     if !video_task.is_finished() {
         video_task.abort();
         let _ = video_task.await;
@@ -778,7 +842,7 @@ fn video_watchdog_allows_slow_start_and_reconnects_on_stall() {
 #[ignore = "connects to configured JetKVM to verify video, without sending input"]
 async fn live_video() -> Result<()> {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("jetkvm_remote::jetkvm=debug")
+        .with_env_filter("jetkvm_remote::jetkvm=debug,jetkvm_remote::audio=debug")
         .try_init();
     let config = Config::load(std::path::Path::new("config.toml"))?;
     let shared = Arc::new(Shared::new());
@@ -791,10 +855,11 @@ async fn live_video() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let count = shared.frame_gen.load(Ordering::Acquire);
             println!(
-                "{} | published {} (+{})",
+                "{} | published {} (+{}) | {}",
                 shared.status.lock().unwrap(),
                 count,
-                count - last
+                count - last,
+                shared.audio.status().1
             );
             if shared.connected.load(Ordering::Relaxed) {
                 if count > last {

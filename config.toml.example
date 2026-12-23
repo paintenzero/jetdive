@@ -22,9 +22,12 @@ llm_api_key = ""
 # llm_input_usd_per_million = 1.0
 # llm_output_usd_per_million = 3.0
 agent_max_steps = 50
-agent_timeout_seconds = 300
 agent_screenshot_width = 1440
 agent_settle_ms = 450
+
+# Optional web research in AI mode. TAVILY_API_KEY overrides this value.
+# Search and page reads share a limit of six requests per task.
+tavily_api_key = ""
 
 # Main window options.
 window_title = "JetKVM Remote"

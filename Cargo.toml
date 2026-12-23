@@ -1,6 +1,6 @@
 [package]
 name = "jetkvm-remote"
-version = "0.3.7"
+version = "0.3.14"
 edition = "2021"
 description = "Basic JetKVM remote control client: WebRTC video, keyboard and mouse"
 
@@ -8,15 +8,17 @@ description = "Basic JetKVM remote control client: WebRTC video, keyboard and mo
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
-eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+cpal = "0.16"
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
 futures-util = "0.3"
+nanoaudio-g722 = "0.1.1"
 openh264 = "0.9"
 jpeg-encoder = "0.7"
 rmp-serde = "1"
 rusqlite = "0.37"
 image = { version = "0.25", default-features = false }
 serde_bytes = "0.11"
-time = "0.3"
+time = { version = "0.3", features = ["local-offset"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 # rtc is the protocol core that webrtc 0.21 wraps. We use it only for the
 # codec registration and RTCP PictureLossIndication types.

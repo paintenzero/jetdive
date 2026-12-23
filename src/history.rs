@@ -2,10 +2,21 @@
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
 use std::{collections::VecDeque, env, fs::DirBuilder, os::unix::fs::DirBuilderExt, path::PathBuf};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 pub type Entry = (OffsetDateTime, String);
 pub type Items = Vec<(i64, String)>;
+
+// Use the local offset at the event's instant, including past DST changes.
+// SQLite and the planner still use the original timestamps and messages.
+fn event_text((timestamp, line): &Entry) -> String {
+    let (time, suffix) = match UtcOffset::local_offset_at(*timestamp) {
+        Ok(offset) => (timestamp.to_offset(offset), ""),
+        Err(_) => (timestamp.to_offset(UtcOffset::UTC), " UTC"),
+    };
+    let (h, m, s, ms) = time.to_hms_milli();
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}{suffix}  {line}")
+}
 
 pub struct History {
     pub(crate) db: Connection,
@@ -146,7 +157,7 @@ impl History {
 
 pub struct Journal {
     pub history: History,
-    pub events: VecDeque<Entry>,
+    pub events: VecDeque<String>,
     sessions: Items,
     lessons: Items,
     error: Option<String>,
@@ -171,7 +182,7 @@ impl Journal {
         } else if entry.1.starts_with("You: ") {
             self.tracker.begin(self.history.db.last_insert_rowid());
         }
-        self.events.push_back(entry);
+        self.events.push_back(event_text(&entry));
         if self.events.len() > 500 {
             self.events.pop_front();
         }
@@ -205,7 +216,7 @@ impl Journal {
             Ok((sessions, lessons, events)) => {
                 self.sessions = sessions;
                 self.lessons = lessons;
-                self.events = events;
+                self.events = events.iter().map(event_text).collect();
             }
             Err(e) => self.error = Some(e.to_string()),
         }
@@ -282,6 +293,21 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_and_reloaded_events_use_the_same_local_time() -> Result<()> {
+        let mut journal = Journal::new(History::init(Connection::open_in_memory()?, "pc")?);
+        let timestamp = OffsetDateTime::from_unix_timestamp_nanos(1_750_000_000_123_000_000)?;
+        let local = timestamp.to_offset(UtcOffset::local_offset_at(timestamp)?);
+        journal.record((timestamp, "Step 1 · test".into()));
+        let (h, m, s) = local.to_hms();
+        let expected = format!("{h:02}:{m:02}:{s:02}.123  Step 1 · test");
+        assert_eq!(journal.events[0], expected);
+        journal.reload();
+        assert_eq!(journal.events[0], expected);
+        assert_eq!(journal.history.recent()?[0].0, timestamp);
+        Ok(())
+    }
+
     #[test]
     fn sessions_and_lessons() -> Result<()> {
         let mut h = History::init(Connection::open_in_memory()?, "pc")?;
