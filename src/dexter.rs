@@ -1,0 +1,1010 @@
+//! Dexter-1 v106 (Steelman-Labs/dexter, src/interfaces/vla_{protocol,client}).
+use crate::jetkvm::{InputEvent, Shared, VideoFrame};
+use crate::mouse::{Command, Kind, Region};
+use anyhow::{bail, ensure, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    sync::{atomic::Ordering, Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type Row = [f64; 5];
+pub type Position = (u16, u16);
+const VERSION: u64 = 106;
+
+#[derive(Clone)]
+pub struct Server {
+    url: String,
+    key: String,
+}
+impl From<&crate::config::Config> for Server {
+    fn from(cfg: &crate::config::Config) -> Self {
+        Self {
+            url: cfg.dexter_url.clone(),
+            key: cfg.dexter_api_key.clone(),
+        }
+    }
+}
+impl Server {
+    async fn connect(&self) -> Result<Socket> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = self.url.as_str().into_client_request()?;
+        if !self.key.is_empty() {
+            let mut auth = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+                "Bearer {}",
+                self.key
+            ))?;
+            auth.set_sensitive(true);
+            req.headers_mut().insert("Authorization", auth);
+        }
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(6), connect_async(req))
+            .await
+            .context("Dexter connect timeout")??;
+        Ok(ws)
+    }
+}
+
+// Stop and input dispatch share this lock. Once stop returns, even a late
+// prediction from an old socket cannot enqueue input after manual control.
+pub(crate) struct Output {
+    key_down: bool,
+    tx: mpsc::UnboundedSender<InputEvent>,
+    position: Position,
+    buttons: u8,
+    stopped: bool,
+}
+impl Output {
+    pub fn key(&mut self, modifier: u8, code: u8) -> Result<()> {
+        ensure!(!self.stopped, "Stopped");
+        let keys = if code == 0 { Vec::new() } else { vec![code] };
+        self.tx.send(InputEvent::Keyboard { modifier, keys })?;
+        self.key_down = modifier != 0 || code != 0;
+        Ok(())
+    }
+    fn stop(&mut self) -> Position {
+        if self.key_down {
+            let _ = self.key(0, 0);
+        }
+        self.stopped = true;
+        self.release_mouse();
+        self.position
+    }
+    pub fn release_mouse(&mut self) {
+        if self.buttons != 0 {
+            let (x, y) = self.position;
+            let _ = self.tx.send(InputEvent::AbsMouse { x, y, buttons: 0 });
+            self.buttons = 0;
+        }
+    }
+}
+
+pub struct Job {
+    pub started: Instant,
+    pub logs: mpsc::UnboundedReceiver<crate::history::Entry>,
+    pub lesson: oneshot::Receiver<String>,
+    pub usage: mpsc::UnboundedReceiver<crate::usage::Call>,
+    cancel: Option<oneshot::Sender<()>>,
+    output: Arc<Mutex<Output>>,
+}
+impl Job {
+    pub fn start(
+        task: crate::agent::Task,
+        shared: Arc<Shared>,
+        tx: mpsc::UnboundedSender<InputEvent>,
+        position: Position,
+        ctx: eframe::egui::Context,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        let (cancel, cancelled) = oneshot::channel();
+        let (save, lesson) = oneshot::channel();
+        let (log_tx, logs) = mpsc::unbounded_channel();
+        let (meter, usage) = mpsc::unbounded_channel();
+        let output = Arc::new(Mutex::new(Output {
+            tx,
+            position,
+            key_down: false,
+            buttons: 0,
+            stopped: false,
+        }));
+        let sink = output.clone();
+        std::thread::Builder::new().name("agent".into()).spawn(move || {
+            let log = |line| {
+                let _ = log_tx.send((time::OffsetDateTime::now_utc(), line));
+                ctx.request_repaint();
+            };
+            let result = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = cancelled => Ok("Stopped".to_owned()),
+                    answer = tokio::time::timeout(task.timeout(), task.run(&shared, &sink, &log, save, meter)) => answer.context("Agent timed out")?,
+                }
+            }));
+            sink.lock().unwrap().stop();
+            let status = result.unwrap_or_else(|e| format!("Error: {e:#}"));
+            log(format!("{status} · {:.2} s total", started.elapsed().as_secs_f32()));
+        })?;
+        Ok(Self {
+            started,
+            logs,
+            usage,
+            lesson,
+            output,
+            cancel: Some(cancel),
+        })
+    }
+    pub fn stop(&mut self) -> Position {
+        self.cancel.take();
+        self.output.lock().unwrap().stop()
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn send(ws: &mut Socket, msg: &impl Serialize) -> Result<()> {
+    ws.send(Message::Binary(rmp_serde::to_vec_named(msg)?.into()))
+        .await?;
+    Ok(())
+}
+async fn receive(ws: &mut Socket) -> Result<Value> {
+    loop {
+        match ws.next().await.context("Dexter disconnected")?? {
+            Message::Binary(data) => return Ok(rmp_serde::from_slice(&data)?),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => bail!("Unexpected Dexter message: {other}"),
+        }
+    }
+}
+async fn expect(ws: &mut Socket, kind: &str) -> Result<Value> {
+    let msg = receive(ws).await?;
+    ensure!(msg["type"] == kind, "Expected {kind}, got {msg}");
+    Ok(msg)
+}
+
+#[derive(Deserialize)]
+struct Play {
+    button_threshold: f64,
+    cursor_deadzone: f64,
+    scroll_threshold: f64,
+    scroll_gain: f64,
+}
+#[derive(Deserialize)]
+struct Actions {
+    rows: Vec<Row>,
+    first_frame_id: u64,
+    read_frame_id: u64,
+    inference_ms: f64,
+    step_status: String,
+}
+#[derive(Serialize)]
+struct Observation<'a> {
+    r#type: &'static str,
+    session_id: &'a str,
+    #[serde(with = "serde_bytes")]
+    frame: &'a [u8],
+    state: Row,
+    frame_id: u64,
+    t: f64,
+    request: bool,
+}
+#[derive(Serialize)]
+struct Warmup<'a> {
+    r#type: &'static str,
+    #[serde(with = "serde_bytes")]
+    frame: &'a [u8],
+}
+pub fn latest(shared: &Shared) -> Result<Arc<VideoFrame>> {
+    ensure!(
+        shared.connected.load(Ordering::Relaxed),
+        "JetKVM disconnected"
+    );
+    let frame = shared.frame.lock().unwrap().clone().context("No video")?;
+    ensure!(
+        frame.decoded_at.elapsed() < Duration::from_secs(2),
+        "JetKVM video stalled"
+    );
+    Ok(frame)
+}
+pub fn jpeg(frame: &VideoFrame) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    jpeg_encoder::Encoder::new(&mut bytes, 85).encode(
+        &frame.rgba,
+        frame.width.try_into()?,
+        frame.height.try_into()?,
+        jpeg_encoder::ColorType::Rgba,
+    )?;
+    Ok(bytes)
+}
+
+/// One Dexter instruction describes one gesture. A model chunk can contain
+/// more clicks, even after the UI has already reacted to the first one.
+struct Gesture {
+    max_releases: u8,
+    releases: u8,
+    inside_start: bool,
+    last_press: Option<Position>,
+}
+impl Gesture {
+    fn new(instruction: &str) -> Self {
+        let text = instruction.to_ascii_lowercase();
+        Self {
+            max_releases: if text.starts_with("double-click") {
+                2
+            } else {
+                1
+            },
+            releases: 0,
+            inside_start: text.contains("start menu")
+                && !text.contains("taskbar")
+                && (text.contains("pinned")
+                    || text.contains("in the start menu")
+                    || text.contains("from the start menu")),
+            last_press: None,
+        }
+    }
+    fn done(&self) -> bool {
+        self.releases >= self.max_releases
+    }
+
+    fn check(&self, before: u8, buttons: u8, y: u16) -> Result<()> {
+        ensure!(!self.done(), "Gesture already released");
+        // A Start menu item isn't on the bottom taskbar. Reject the press
+        // before it can dismiss the menu; never guess a replacement point.
+        let in_bottom_strip = u32::from(y) * 100 > 96 * 32767;
+        ensure!(!(self.inside_start && before == 0 && buttons != 0 && in_bottom_strip),
+            "Rejected bottom-edge click ({:.1}% down) for a Start menu item. Use keyboard search instead", y as f64 * 100. / 32767.);
+        Ok(())
+    }
+    fn record(&mut self, before: u8, buttons: u8, position: Position) {
+        if before == 0 && buttons != 0 {
+            self.last_press = Some(position);
+        }
+        if before != 0 && buttons == 0 {
+            self.releases += 1;
+        }
+    }
+    fn report(&self, size: (usize, usize)) -> String {
+        if let Some((x, y)) = self.last_press {
+            let px = x as usize * size.0 / 32768;
+            let py = y as usize * size.1 / 32768;
+            format!(
+                "Dexter: {} release(s); last press ({px}, {py}) on {}×{}. Verify the result",
+                self.releases, size.0, size.1
+            )
+        } else {
+            "Dexter: ended without a button press".into()
+        }
+    }
+}
+
+// Distances are in remote pixels, not in 0..32767 HID units. Compare to
+// the last emitted point so a sequence of deliberate small moves accumulates.
+fn distance(a: Position, b: Position, size: (usize, usize)) -> f64 {
+    let dx = a.0.abs_diff(b.0) as f64 * size.0 as f64;
+    let dy = a.1.abs_diff(b.1) as f64 * size.1 as f64;
+    dx.hypot(dy) / 32767.
+}
+
+struct Mouse {
+    size: (usize, usize),
+    held: Option<(f64, f64)>,
+    scroll: f64,
+    gesture: Gesture,
+    region: Option<Region>,
+    anchor: Option<Position>,
+    advanced: bool,
+    idle_batches: usize,
+    batches: usize,
+    scrolled: bool,
+}
+impl Mouse {
+    fn new(instruction: &str, size: (usize, usize)) -> Self {
+        Self {
+            size,
+            held: None,
+            scroll: 0.,
+            gesture: Gesture::new(instruction),
+            region: None,
+            anchor: None,
+            advanced: false,
+            idle_batches: 0,
+            batches: 0,
+            scrolled: false,
+        }
+    }
+
+    // Count complete predictions, not duplicate rows inside one prediction
+    // or ticks waiting for the server. Never infer a click from a stable hover.
+    fn end_batch(&mut self) -> bool {
+        self.batches += 1;
+        if std::mem::take(&mut self.advanced) {
+            self.idle_batches = 0;
+        } else {
+            self.idle_batches += 1;
+        }
+        self.idle_batches >= 4
+            || (self.batches >= 12 && self.gesture.last_press.is_none() && !self.scrolled)
+    }
+
+    // Dexter supplies the path and press timing. Constrain the prediction
+    // to the tool's button, with no incidental clicks on hover or wheel moves.
+    fn play_row(
+        &mut self,
+        kind: Kind,
+        [x, y, left, right, _]: Row,
+        play: &Play,
+        out: &mut Output,
+    ) -> Result<(f64, Option<String>)> {
+        let press = left.max(right);
+        let (left, right) = match kind {
+            Kind::Hover => (0., 0.),
+            Kind::RightClick => (0., press),
+            Kind::LeftClick | Kind::DoubleClick | Kind::Drag => (press, 0.),
+        };
+        self.apply([x, y, left, right, 0.], play, out)
+    }
+
+    fn apply(
+        &mut self,
+        [x, y, left, right, wheel]: Row,
+        play: &Play,
+        out: &mut Output,
+    ) -> Result<(f64, Option<String>)> {
+        ensure!(!out.stopped, "Stopped");
+        let buttons =
+            u8::from(left > play.button_threshold) | (u8::from(right > play.button_threshold) << 1);
+        let scroll = if wheel.abs() >= play.scroll_threshold {
+            wheel
+        } else {
+            0.0
+        };
+        self.scroll += scroll * play.scroll_gain;
+        let ticks = self.scroll.trunc().clamp(-5., 5.) as i16;
+        self.scroll = self.scroll.fract();
+        let (x, y) = self
+            .held
+            .filter(|(a, b)| (x - a).hypot(y - b) < play.cursor_deadzone)
+            .unwrap_or((x, y));
+        self.held = Some((x, y));
+        let hid = |n: f64| (n * 32767.).round().clamp(1., 32767.) as u16;
+        // A release lands at the last commanded point, not the next move.
+        let (x, y) = if out.buttons & !buttons != 0 {
+            out.position
+        } else {
+            (hid(x), hid(y))
+        };
+        let transition = buttons != out.buttons;
+        let moved = (x, y) != out.position
+            && (buttons != 0 || distance(out.position, (x, y), self.size) >= 1.5);
+        // Do not suppress button edges, precise drags, or wheel ticks. Keep
+        // reporting the actual (filtered) pointer state to the model.
+        if !transition && !moved && ticks == 0 {
+            return Ok((scroll, None));
+        }
+        let (x, y) = if transition || moved {
+            (x, y)
+        } else {
+            out.position
+        };
+        if let Some(region) = self.region {
+            if out.buttons == 0 && buttons != 0 {
+                ensure!(region.contains(x,y),"No click sent: predicted point ({:.0}%, {:.0}%) is outside the requested {} region. Select a distinct visible landmark.",x as f64*100./32767.,y as f64*100./32767.,region.label());
+            }
+        }
+        self.gesture.check(out.buttons, buttons, y)?;
+        if transition || moved {
+            out.tx.send(InputEvent::AbsMouse { x, y, buttons })?;
+        }
+        if transition
+            || ticks != 0
+            || self
+                .anchor
+                .is_none_or(|p| distance(p, (x, y), self.size) >= 4.)
+        {
+            self.anchor = Some((x, y));
+            self.advanced = true;
+        }
+        self.gesture.record(out.buttons, buttons, (x, y));
+        let px = x as usize * self.size.0 / 32768;
+        let py = y as usize * self.size.1 / 32768;
+        let mut action = format!("Pointer ({px}, {py}) px");
+        for (bit, name) in [(1, "left"), (2, "right")] {
+            if (out.buttons ^ buttons) & bit != 0 {
+                action += &format!(
+                    " · {name} {}",
+                    if buttons & bit != 0 { "down" } else { "up" }
+                );
+            }
+        }
+        out.position = (x, y);
+        out.buttons = buttons;
+        if ticks != 0 {
+            out.tx.send(InputEvent::Wheel { x: 0, y: ticks })?;
+            self.scrolled = true;
+            action += &format!(" · wheel {ticks:+}");
+        }
+        Ok((scroll, Some(action)))
+    }
+}
+
+pub enum Request<'a> {
+    Gesture(&'a Command),
+    Scroll { target: &'a str, ticks: i16 },
+}
+
+// Wheel direction follows USB HID: positive is up. Keep ticks separate so
+// the target app can observe them and cancellation can interrupt a burst.
+async fn send_wheel(
+    ticks: i16,
+    size: (usize, usize),
+    shared: &Shared,
+    sink: &Mutex<Output>,
+) -> Result<String> {
+    ensure!(
+        (1..=8).contains(&ticks.unsigned_abs()),
+        "Invalid scroll amount"
+    );
+    let (x, y) = {
+        let out = sink.lock().unwrap();
+        ensure!(!out.stopped && out.buttons == 0, "Pointer not available");
+        let (x, y) = out.position;
+        // Reassert the absolute position even when the previous HID position
+        // was only an estimate or a duplicate suppressed by the jitter filter.
+        out.tx.send(InputEvent::AbsMouse { x, y, buttons: 0 })?;
+        (x, y)
+    };
+    for i in 0..ticks.unsigned_abs() {
+        tokio::time::sleep(Duration::from_millis(if i == 0 { 150 } else { 75 })).await;
+        let frame = latest(shared)?;
+        ensure!(
+            (frame.width, frame.height) == size,
+            "Display changed during scroll"
+        );
+        let out = sink.lock().unwrap();
+        ensure!(
+            !out.stopped && out.buttons == 0 && out.position == (x, y),
+            "Scroll cancelled"
+        );
+        out.tx.send(InputEvent::Wheel {
+            x: 0,
+            y: ticks.signum(),
+        })?;
+    }
+    Ok(format!(
+        "Wheel {} · {} ticks at ({}, {}) px · no click",
+        if ticks < 0 { "down" } else { "up" },
+        ticks.unsigned_abs(),
+        x as usize * size.0 / 32768,
+        y as usize * size.1 / 32768
+    ))
+}
+
+pub struct Outcome {
+    pub report: String,
+    pub stalled: bool,
+}
+
+#[derive(Default)]
+pub struct Pointer {
+    connection: Option<(Socket, Value, (usize, usize))>,
+}
+impl Pointer {
+    pub async fn run(
+        &mut self,
+        server: &Server,
+        request: Request<'_>,
+        shared: &Shared,
+        sink: &Mutex<Output>,
+        log: &impl Fn(String),
+    ) -> Result<Outcome> {
+        let (prompt, wheel, kind, region) = match request {
+            Request::Gesture(command) => {
+                (command.instruction(), None, command.gesture, command.region)
+            }
+            Request::Scroll { target, ticks } => (
+                format!("Move the cursor over {target}"),
+                Some(ticks),
+                Kind::Hover,
+                None,
+            ),
+        };
+        let mut frame = latest(shared)?;
+        let size = (frame.width, frame.height);
+        let mut image = jpeg(&frame)?;
+        // Take ownership until clean session_end. A timeout or protocol error
+        // discards the connection rather than reusing an uncertain session.
+        let (mut ws, cfg) = if let Some((ws, cfg, _)) =
+            self.connection.take().filter(|c| c.2 == size)
+        {
+            (ws, cfg)
+        } else {
+            let mut ws = server.connect().await?;
+            send(&mut ws, &json!({"type":"config", "protocol_version":VERSION,"platform":std::env::consts::OS,"package_version":env!("CARGO_PKG_VERSION"),"features":[]})).await?;
+            let cfg = expect(&mut ws, "server_config").await?;
+            let rect = json!({"x":0,"y":0,"w":size.0,"h":size.1});
+            send(
+                &mut ws,
+                &json!({"type":"view","display":rect,"wanted":rect}),
+            )
+            .await?;
+            ensure!(
+                expect(&mut ws, "view_set").await?["capture"] == rect,
+                "Dexter did not accept the full display"
+            );
+            log(format!("{}×{} · warming up Dexter", size.0, size.1));
+            send(
+                &mut ws,
+                &Warmup {
+                    r#type: "warmup",
+                    frame: &image,
+                },
+            )
+            .await?;
+            expect(&mut ws, "warmup_done").await?;
+            (ws, cfg)
+        };
+        let schedule = &cfg["image_schedule"];
+        ensure!(
+            cfg["protocol_version"] == VERSION
+                && cfg["combine"]["name"] == "play_steps"
+                && schedule["image_on_every_capture"] == true,
+            "Expected Dexter v106 play_steps"
+        );
+        let hz = cfg["control_hz"].as_u64().context("Missing control_hz")?;
+        let stride = schedule["request_stride"]
+            .as_u64()
+            .context("Missing request_stride")?;
+        ensure!((1..=240).contains(&hz) && stride > 0, "Invalid schedule");
+        let play: Play = serde_json::from_value(cfg["play"].clone())?;
+        let id = time::OffsetDateTime::now_utc()
+            .unix_timestamp_nanos()
+            .to_string();
+        send(&mut ws, &json!({"type":"session_begin","session_id":id})).await?;
+        ensure!(
+            expect(&mut ws, "session_ready").await?["session_id"] == id,
+            "Wrong session"
+        );
+        send(
+            &mut ws,
+            &json!({"type":"instruction","session_id":id,"text":prompt,"frame_id":0}),
+        )
+        .await?;
+        let start = Instant::now();
+        let mut timer = tokio::time::interval(Duration::from_secs_f64(1. / hz as f64));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut mouse = Mouse::new(&prompt, size);
+        mouse.region = region;
+        let mut stalled = false;
+        let mut queue = VecDeque::new();
+        let mut pending = None;
+        let mut next_request = 0;
+        let mut frame_id = 0u64;
+        let mut complete = false;
+        loop {
+            tokio::select! {
+                reply = receive(&mut ws) => {
+                    let msg = reply?;
+                    ensure!(msg["session_id"] == id,"Wrong session");
+                    if msg["type"] == "obs_ack" {continue;}
+                    ensure!(msg["type"] == "actions", "Unexpected reply: {msg}");
+                    let a: Actions = serde_json::from_value(msg)?;
+                    let (requested, sent): (u64,Instant) = pending.take().context("Unsolicited actions")?;
+                    ensure!(requested == a.read_frame_id && a.first_frame_id > requested && (1..=512).contains(&a.rows.len()),"Invalid prediction sequence");
+                    log(format!("{} actions · {:.1} ms inference · {} ms round trip · {}",a.rows.len(),a.inference_ms,sent.elapsed().as_millis(),a.step_status));
+                    match a.step_status.as_str() {
+                        "complete" => complete = true,
+                        "impossible" => return Ok(Outcome {report:format!("Dexter: impossible. {}", mouse.gesture.report(size)), stalled:false}),
+                        "none" => (),
+                        _ => bail!("Unknown step status"),
+                    }
+                    // Overlap inference with the tail of playback, except double clicks.
+                    let twice = [2,3].iter().any(|&i| a.rows.split(|r| r[i] <= 0.5).filter(|s| !s.is_empty()).count() >= 2);
+                    let lead = if twice {0} else {a.first_frame_id - requested};
+                    let offset = (a.rows.len() as u64).saturating_sub(lead).max(1);
+                    next_request = (frame_id + queue.len() as u64 + offset).max(requested.saturating_add(stride));
+                    let len=a.rows.len();
+                    queue.extend(a.rows.into_iter().enumerate().map(|(i,row)|(row,i+1==len)));
+                }
+                _ = timer.tick() => {
+                    let current = latest(shared)?;
+                    ensure!((current.width,current.height)==size,"Video resolution changed");
+                    // Don't fill the socket with redundant screen uploads while
+                    // the sole request is in flight and there's nothing to play.
+                    // Each real observation still contains a fresh image.
+                    if let Some((_,sent))=pending {
+                        ensure!(sent.elapsed()<Duration::from_secs(8),"No Dexter prediction in 8 seconds");
+                        if queue.is_empty() {
+                            frame_id+=1;
+                            continue;
+                        }
+                    }
+                    let next=queue.pop_front();
+                    let (state, command) = {
+                        let mut out = sink.lock().unwrap();
+                        let action = next.map(|(row,_)| mouse.play_row(kind,row, &play, &mut out)).transpose()?;
+                        let (x, y) = out.position;
+                        let state = [
+                            x as f64 / 32767., y as f64 / 32767.,
+                            (out.buttons & 1) as f64, (out.buttons >> 1) as f64,
+                            action.as_ref().map_or(0., |a| a.0),
+                        ];
+                        (state, action)
+                    };
+                    if let Some((_, Some(line))) = command { log(line); }
+                    if mouse.gesture.done() || (complete && queue.is_empty()) {break;}
+                    if matches!(next,Some((_,true))) && mouse.end_batch() {
+                        stalled=true;
+                        break;
+                    }
+                    if !Arc::ptr_eq(&current,&frame) {
+                        frame = current;
+                        image = jpeg(&frame)?;
+                    }
+                    let request = !complete && pending.is_none() && frame_id >= next_request;
+                    if request { pending = Some((frame_id,Instant::now())); }
+                    send(&mut ws,&Observation {r#type:"obs",session_id:&id,frame:&image,state,frame_id,t:start.elapsed().as_secs_f64(),request}).await?;
+                    frame_id += 1;
+                }
+            }
+        }
+        sink.lock().unwrap().release_mouse();
+        send(&mut ws, &json!({"type":"session_end","session_id":id})).await?;
+        loop {
+            let msg = receive(&mut ws).await?;
+            ensure!(msg["session_id"] == id, "Wrong session");
+            if msg["type"] == "session_ended" {
+                break;
+            }
+            // An overlapped prediction may be in flight when we finish on
+            // release. Drain it but never play it against the next screen.
+            ensure!(
+                msg["type"] == "obs_ack" || msg["type"] == "actions",
+                "Expected session_ended"
+            );
+        }
+        self.connection = Some((ws, cfg, size));
+        if let Some(ticks) = wheel {
+            if complete && !stalled {
+                let report = send_wheel(ticks, size, shared, sink).await?;
+                return Ok(Outcome {
+                    report,
+                    stalled: false,
+                });
+            }
+            return Ok(Outcome {
+                report: "Dexter could not position the pointer. No wheel ticks sent.".into(),
+                stalled: true,
+            });
+        }
+        let mut report = mouse.gesture.report(size);
+        if stalled {
+            report = format!("Dexter stalled after {} predictions. {report} Check the screen; try keyboard navigation or a shorter target description.",mouse.batches);
+        }
+        Ok(Outcome { report, stalled })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_releases_keyboard_and_blocks_late_input() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut out = Output {
+            tx,
+            position: (1, 1),
+            buttons: 0,
+            key_down: false,
+            stopped: false,
+        };
+        out.key(1, 22).unwrap();
+        out.stop();
+        assert!(out.key(0, 40).is_err());
+        assert!(
+            matches!(rx.try_recv(), Ok(InputEvent::Keyboard { modifier:1, keys }) if keys==[22])
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(InputEvent::Keyboard { modifier:0, keys }) if keys.is_empty())
+        );
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn rejects_center_press_for_upper_right_and_respects_button() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut out = Output {
+            tx,
+            position: (16384, 16384),
+            key_down: false,
+            buttons: 0,
+            stopped: false,
+        };
+        let play = Play {
+            button_threshold: 0.5,
+            cursor_deadzone: 0.,
+            scroll_threshold: 0.05,
+            scroll_gain: 1.,
+        };
+        let mut mouse = Mouse::new(
+            "Right click pale path in the upper right of the screen",
+            (1920, 1080),
+        );
+        mouse.region = Some(Region::UpperRight);
+        // Actual near-character point from the failed road navigation.
+        let miss = [925. / 1920., 579. / 1080., 1., 0., 0.];
+        assert!(mouse
+            .play_row(Kind::RightClick, miss, &play, &mut out)
+            .is_err());
+        assert!(rx.is_empty());
+        let hit = [0.7, 0.3, 1., 0., 2.];
+        mouse.play_row(Kind::Hover, hit, &play, &mut out).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::AbsMouse { buttons: 0, .. })
+        ));
+        mouse
+            .play_row(Kind::RightClick, hit, &play, &mut out)
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::AbsMouse { buttons: 2, .. })
+        ));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn pinned_icon_taskbar_misses_are_not_sent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut out = Output {
+            tx,
+            position: (16384, 16384),
+            key_down: false,
+            buttons: 0,
+            stopped: false,
+        };
+        let play = Play {
+            button_threshold: 0.5,
+            cursor_deadzone: 0.,
+            scroll_threshold: 0.05,
+            scroll_gain: 1.,
+        };
+        let mut mouse = Mouse::new(
+            "Click the Battle.net icon in the Pinned section of the Start menu",
+            (1920, 1080),
+        );
+        for (x, y) in [
+            (5902., 32024.),
+            (8182., 31627.),
+            (5899., 32016.),
+            (5900., 32009.),
+        ] {
+            assert!(mouse
+                .apply([x / 32767., y / 32767., 1., 0., 0.], &play, &mut out)
+                .is_err());
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(Gesture::new("Click Start on the taskbar")
+            .check(0, 1, 32024)
+            .is_ok());
+        assert!(mouse.gesture.check(0, 1, 16000).is_ok());
+    }
+
+    #[test]
+    fn one_instruction_has_one_release_unless_double_click() {
+        for (instruction, count) in [("Click", 1), ("Drag", 1), ("Double-click", 2)] {
+            let mut gesture = Gesture::new(instruction);
+            for _ in 0..count {
+                assert!(!gesture.done());
+                gesture.check(0, 1, 100).unwrap();
+                gesture.record(0, 1, (100, 100));
+                gesture.record(1, 0, (100, 100));
+            }
+            assert!(gesture.done());
+            assert!(gesture.check(0, 1, 100).is_err());
+        }
+    }
+
+    #[test]
+    fn stalled_tile_trace_stops_without_a_click() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut out = Output {
+            tx,
+            position: (9136, 2330),
+            key_down: false,
+            buttons: 0,
+            stopped: false,
+        };
+        let play = Play {
+            button_threshold: 0.5,
+            cursor_deadzone: 0.,
+            scroll_threshold: 0.05,
+            scroll_gain: 1.,
+        };
+        let mut mouse = Mouse::new("Click the game tile", (1920, 1080));
+        // Reproduce the actual four-row predictions from the stalled task.
+        let batches = [
+            (16964, 8586),
+            (22528, 11224),
+            (22513, 11183),
+            (22507, 11200),
+            (22509, 11196),
+            (22508, 11193),
+        ];
+        for (i, (x, y)) in batches.into_iter().enumerate() {
+            for _ in 0..4 {
+                mouse
+                    .apply(
+                        [x as f64 / 32767., y as f64 / 32767., 0., 0., 0.],
+                        &play,
+                        &mut out,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(mouse.end_batch(), i == 5);
+        }
+        assert!((2..=3).contains(&rx.len()));
+        while let Ok(event) = rx.try_recv() {
+            assert!(matches!(event, InputEvent::AbsMouse { buttons: 0, .. }));
+        }
+        assert!(mouse.gesture.last_press.is_none());
+    }
+
+    #[test]
+    fn suppress_jitter_but_preserve_click_drag_and_scroll() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut out = Output {
+            tx,
+            position: (16384, 16384),
+            key_down: false,
+            buttons: 0,
+            stopped: false,
+        };
+        let play = Play {
+            button_threshold: 0.5,
+            cursor_deadzone: 0.,
+            scroll_threshold: 0.05,
+            scroll_gain: 1.,
+        };
+        let mut mouse = Mouse::new("Drag", (1920, 1080));
+        for x in [16384, 16386, 16381, 16390] {
+            assert!(mouse
+                .apply([x as f64 / 32767., 0.5, 0., 0., 0.], &play, &mut out)
+                .unwrap()
+                .1
+                .is_none());
+        }
+        assert!(rx.is_empty());
+        assert_eq!(out.position, (16384, 16384));
+        for (x, button, wheel) in [
+            (16385, 0., 1.),
+            (16385, 1., 0.),
+            (16386, 1., 0.),
+            (16386, 0., 0.),
+        ] {
+            mouse
+                .apply([x as f64 / 32767., 0.5, button, 0., wheel], &play, &mut out)
+                .unwrap();
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::Wheel { x: 0, y: 1 })
+        ));
+        for (expected, mask) in [(16385, 1), (16386, 1), (16386, 0)] {
+            assert!(
+                matches!(rx.try_recv(),Ok(InputEvent::AbsMouse{x,buttons,..}) if x==expected && buttons==mask)
+            );
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn click_scroll_and_cancel() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut out = Output {
+            tx,
+            position: (1, 1),
+            key_down: false,
+            buttons: 0,
+            stopped: false,
+        };
+        let play = Play {
+            button_threshold: 0.5,
+            cursor_deadzone: 0.,
+            scroll_threshold: 0.05,
+            scroll_gain: 1.,
+        };
+        let mut mouse = Mouse::new("Double-click", (1920, 1080));
+        for row in [
+            [0.5, 0., 0.9, 0., 0.6],
+            [0.2, 0.2, 0., 0., 0.6],
+            [1., 1., 0., 1., 0.],
+        ] {
+            mouse.apply(row, &play, &mut out).unwrap();
+        }
+        out.stop();
+        assert!(mouse.apply([1.; 5], &play, &mut out).is_err());
+        for buttons in [1, 0] {
+            assert!(
+                matches!(rx.try_recv(),Ok(InputEvent::AbsMouse{x:16384,y:1,buttons:b}) if b==buttons)
+            );
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::Wheel { x: 0, y: 1 })
+        ));
+        for buttons in [2, 0] {
+            assert!(
+                matches!(rx.try_recv(),Ok(InputEvent::AbsMouse{x:32767,y:32767,buttons:b}) if b==buttons)
+            );
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the configured Dexter server with a synthetic image and no JetKVM"]
+    async fn live_inference() -> Result<()> {
+        let config = crate::config::Config::load(std::path::Path::new("config.toml"))?;
+        let shared = Arc::new(Shared::new());
+        shared.connected.store(true, Ordering::Relaxed);
+        let mut rgba = vec![255; 1280 * 720 * 4];
+        for y in 140..210 {
+            for x in 820..980 {
+                let i = (y * 1280 + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[0, 60, 220, 255]);
+            }
+        }
+        let refresh = || {
+            *shared.frame.lock().unwrap() = Some(Arc::new(VideoFrame {
+                width: 1280,
+                height: 720,
+                rgba: rgba.clone(),
+                decoded_at: Instant::now(),
+            }))
+        };
+        refresh();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = Mutex::new(Output {
+            tx,
+            position: (16384, 16384),
+            key_down: false,
+            buttons: 0,
+            stopped: false,
+        });
+        let mut pointer = Pointer::default();
+        let server = Server::from(&config);
+        let command = Command {
+            gesture: Kind::LeftClick,
+            target: "the blue button".into(),
+            label: None,
+            region: Some(Region::UpperRight),
+            destination: None,
+        };
+        let result = tokio::select! {
+            res=tokio::time::timeout(Duration::from_secs(45),pointer.run(&server,Request::Gesture(&command),&shared,&sink,&|line|println!("{line}"))) => res??,
+            _=async {loop {refresh();tokio::time::sleep(Duration::from_millis(200)).await;}}=>unreachable!(),
+        };
+        let done = !result.stalled && result.report.starts_with("Dexter: 1 release");
+        let mut clicked = false;
+        while let Ok(event) = rx.try_recv() {
+            if let InputEvent::AbsMouse { x, y, buttons: 1 } = event {
+                let px = x as u32 * 1280 / 32767;
+                let py = y as u32 * 720 / 32767;
+                clicked = (820..980).contains(&px) && (140..210).contains(&py);
+            }
+        }
+        ensure!(
+            done && clicked,
+            "No completed click on the synthetic button"
+        );
+        Ok(())
+    }
+}

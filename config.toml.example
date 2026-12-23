@@ -1,0 +1,38 @@
+# JetKVM Remote configuration
+
+# Base URL of the JetKVM device (no trailing slash).
+# Use http:// for a local device. https:// falls back to HTTP signaling.
+url = "http://jetkvm.local"
+
+# Local web-interface password. Leave empty if the JetKVM has no password.
+password = ""
+
+# Dexter-1 receives video and prompts only when you run an AI command.
+dexter_url = "ws://192.168.2.50:8765/ws"
+# Optional. DEXTER_API_KEY overrides this value.
+dexter_api_key = ""
+
+# OpenAI-compatible Chat Completions endpoint with images and native tools.
+llm_base_url = "https://openrouter.ai/api/v1"
+llm_model = "meta/muse-ember-1.1"
+# LLM_API_KEY overrides this setting. Leave blank for keyless local servers.
+llm_api_key = ""
+# Optional fallback USD / million tokens when the API omits usage.cost.
+# Set both to your model's actual rates. Provider charges take precedence.
+# llm_input_usd_per_million = 1.0
+# llm_output_usd_per_million = 3.0
+agent_max_steps = 50
+agent_timeout_seconds = 300
+agent_screenshot_width = 1440
+agent_settle_ms = 450
+
+# Main window options.
+window_title = "JetKVM Remote"
+window_width = 1280
+window_height = 720
+
+# Accept invalid TLS certificates for https:// URLs (JetKVM uses a self-signed cert).
+accept_invalid_certs = false
+
+# Wait time before a reconnect attempt after a disconnect.
+reconnect_delay_ms = 3000

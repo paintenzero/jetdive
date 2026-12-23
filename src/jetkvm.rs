@@ -1,0 +1,1000 @@
+//! JetKVM connection: WebRTC signaling, video track decoding and the "rpc"
+//! data channel used for keyboard and mouse reports.
+
+use crate::config::Config;
+use crate::video::Receiver;
+use anyhow::{anyhow, bail, Context, Result};
+use async_trait::async_trait;
+use base64::Engine as _;
+use eframe::egui;
+use futures_util::{SinkExt, StreamExt};
+use openh264::formats::YUVSource;
+use rtc::peer_connection::configuration::media_engine::MediaEngine;
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{interval, timeout, Instant};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use webrtc::data_channel::DataChannelEvent;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{
+    register_default_interceptors, MediaEngine as WebrtcMediaEngine, PeerConnection,
+    PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+    RTCIceCandidateInit, RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription,
+    Registry,
+};
+use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+
+/// One decoded RGBA video frame.
+pub struct VideoFrame {
+    pub decoded_at: std::time::Instant,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// The data channel can connect several seconds before the video track. A
+/// silent track after playback starts is a different failure from slow startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoHealth {
+    Waiting,
+    Live,
+    Stalled,
+}
+
+const STALE: Duration = Duration::from_secs(2);
+const RECOVER_AFTER: Duration = Duration::from_secs(15);
+const STARTUP_LIMIT: Duration = Duration::from_secs(18);
+
+fn health(age: Option<Duration>) -> VideoHealth {
+    match age {
+        None => VideoHealth::Waiting,
+        Some(age) if age >= STALE => VideoHealth::Stalled,
+        Some(_) => VideoHealth::Live,
+    }
+}
+
+fn needs_reconnect(age: Option<Duration>, connected_for: Duration) -> bool {
+    match age {
+        Some(elapsed) => elapsed >= RECOVER_AFTER,
+        None => connected_for >= STARTUP_LIMIT,
+    }
+}
+
+/// State shared between the WebRTC worker thread and the GUI.
+pub struct Shared {
+    pub frame: Mutex<Option<Arc<VideoFrame>>>,
+    pub frame_gen: AtomicU64,
+    pub video_diagnostic: Mutex<Option<String>>,
+    pub cursor: Mutex<crate::cursor::Trace>,
+    pub status: Mutex<String>,
+    pub connected: AtomicBool,
+}
+
+impl Shared {
+    fn frame_age(&self) -> Option<Duration> {
+        self.frame
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|frame| frame.decoded_at.elapsed())
+    }
+
+    pub fn video_health(&self) -> VideoHealth {
+        health(self.frame_age())
+    }
+
+    pub fn new() -> Self {
+        Self {
+            frame: Mutex::new(None),
+            frame_gen: AtomicU64::new(0),
+            video_diagnostic: Mutex::default(),
+            cursor: Mutex::default(),
+            status: Mutex::new(String::from("Starting...")),
+            connected: AtomicBool::new(false),
+        }
+    }
+}
+
+fn set_status(shared: &Shared, ctx: &egui::Context, text: impl Into<String>) {
+    *shared.status.lock().unwrap() = text.into();
+    ctx.request_repaint();
+}
+
+/// Input events that the GUI sends to the JetKVM data channel.
+#[derive(Debug, Clone)]
+pub enum InputEvent {
+    Keyboard { modifier: u8, keys: Vec<u8> },
+    AbsMouse { x: u16, y: u16, buttons: u8 },
+    Wheel { x: i16, y: i16 },
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[derive(Clone)]
+struct PcHandler {
+    gather_done: watch::Sender<bool>,
+    state: watch::Sender<Option<RTCPeerConnectionState>>,
+    track_tx: mpsc::UnboundedSender<Arc<dyn TrackRemote>>,
+}
+
+#[async_trait]
+impl PeerConnectionEventHandler for PcHandler {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.gather_done.send_replace(true);
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        tracing::info!("peer connection state: {state:?}");
+        self.state.send_replace(Some(state));
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let _ = self.track_tx.send(track);
+    }
+}
+
+/// Start the background thread that keeps a WebRTC connection to the JetKVM alive.
+pub fn spawn_worker(
+    config: Config,
+    shared: Arc<Shared>,
+    input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    ctx: egui::Context,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("jetkvm-webrtc".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    set_status(&shared, &ctx, format!("Runtime error: {e}"));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let mut input_rx = input_rx;
+                loop {
+                    let result = run_connection(&config, &shared, &mut input_rx, &ctx).await;
+                    shared.connected.store(false, Ordering::Relaxed);
+                    *shared.frame.lock().unwrap() = None;
+                    let detail = match result {
+                        Ok(()) => "connection closed".to_string(),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    set_status(
+                        &shared,
+                        &ctx,
+                        format!(
+                            "Disconnected: {detail}. Reconnecting in {} ms...",
+                            config.reconnect_delay_ms
+                        ),
+                    );
+                    tokio::time::sleep(Duration::from_millis(config.reconnect_delay_ms)).await;
+                }
+            });
+        });
+    if let Err(e) = spawned {
+        eprintln!("cannot start WebRTC worker thread: {e}");
+    }
+}
+
+/// Build the WebRTC peer connection and the RPC data channel, then serve input
+/// events until the connection fails or closes.
+async fn run_connection(
+    config: &Config,
+    shared: &Arc<Shared>,
+    input_rx: &mut mpsc::UnboundedReceiver<InputEvent>,
+    ctx: &egui::Context,
+) -> Result<()> {
+    let base = config.url.trim_end_matches('/').to_string();
+    set_status(shared, ctx, format!("Connecting to {base}..."));
+
+    let http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(config.accept_invalid_certs)
+        .build()
+        .context("build HTTP client")?;
+
+    // Optional local login. The web UI cookie unlocks /webrtc/signaling/client.
+    let mut cookie: Option<String> = None;
+    if !config.password.is_empty() {
+        let resp = http
+            .post(format!("{base}/auth/login-local"))
+            .json(&serde_json::json!({ "password": config.password }))
+            .send()
+            .await
+            .context("login request")?;
+        if !resp.status().is_success() {
+            bail!("login failed with HTTP {}", resp.status());
+        }
+        if let Some(sc) = resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+        {
+            let pair = sc.split(';').next().unwrap_or("").trim();
+            if !pair.is_empty() {
+                cookie = Some(pair.to_string());
+            }
+        }
+    }
+
+    // Only H.264 is offered. If H.265 were offered, JetKVM would prefer it.
+    let mut media: WebrtcMediaEngine = MediaEngine::default();
+    let feedback = vec![
+        RTCPFeedback {
+            typ: "goog-remb".into(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "ccm".into(),
+            parameter: "fir".into(),
+        },
+        RTCPFeedback {
+            typ: "nack".into(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "nack".into(),
+            parameter: "pli".into(),
+        },
+    ];
+    media.register_codec(
+        RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: "video/H264".to_string(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                        .to_string(),
+                rtcp_feedback: feedback,
+            },
+            payload_type: 102,
+        },
+        RtpCodecKind::Video,
+    )?;
+    let registry = register_default_interceptors(Registry::new(), &mut media)?;
+
+    let (gather_tx, mut gather_rx) = watch::channel(false);
+    let (state_tx, mut state_rx) = watch::channel(None);
+    let (track_tx, mut track_rx) = mpsc::unbounded_channel();
+    let handler = Arc::new(PcHandler {
+        gather_done: gather_tx,
+        state: state_tx,
+        track_tx,
+    });
+
+    // A 1080p IDR can arrive as hundreds of UDP datagrams in a single burst.
+    // Tune only our own socket; no system-wide sysctl or firewall changes.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    let sock = socket2::SockRef::from(&socket);
+    if let Err(e) = sock.set_recv_buffer_size(4 * 1024 * 1024) {
+        tracing::warn!("UDP buffer unchanged: {e}");
+    }
+    tracing::debug!("WebRTC UDP receive buffer: {:?}", sock.recv_buffer_size());
+    let runtime = webrtc::runtime::default_runtime().context("missing WebRTC runtime")?;
+    let provider = webrtc::peer_connection::crypto::default_provider()
+        .map_err(|e| anyhow!("WebRTC provider: {e}"))?;
+    let mux = webrtc::peer_connection::transport::udp_mux::UDPMuxDefault::new(
+        runtime.clone(),
+        socket,
+        provider,
+    )?;
+    let pc_impl = PeerConnectionBuilder::<&'static str>::new()
+        .with_runtime(runtime)
+        .with_udp_mux(mux)
+        .with_configuration(RTCConfigurationBuilder::new().build())
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_handler(handler)
+        .build()
+        .await
+        .context("build peer connection")?;
+    let pc: Arc<dyn PeerConnection> = Arc::new(pc_impl);
+
+    let rpc = pc
+        .create_data_channel("rpc", None)
+        .await
+        .context("create rpc data channel")?;
+    pc.add_transceiver_from_kind(
+        RtpCodecKind::Video,
+        Some(RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Recvonly,
+            streams: vec![],
+            send_encodings: vec![],
+        }),
+    )
+    .await
+    .context("add receive-only video transceiver")?;
+
+    // Create the offer and wait for local ICE gathering to finish (no trickle ICE).
+    let offer = pc.create_offer(None).await.context("create offer")?;
+    pc.set_local_description(offer)
+        .await
+        .context("set local description")?;
+    if !*gather_rx.borrow() {
+        let gathered = timeout(Duration::from_secs(10), async {
+            while !*gather_rx.borrow() {
+                if gather_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_ok();
+        if !gathered {
+            tracing::warn!("ICE gathering timed out, using partial candidates");
+        }
+    }
+    let local = pc
+        .local_description()
+        .await
+        .ok_or_else(|| anyhow!("no local description"))?;
+    let offer_b64 = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&local)?);
+
+    // Signaling: WebSocket first, legacy HTTP POST as a fallback.
+    set_status(shared, ctx, "Signaling...".to_string());
+    let ws_url = to_ws_url(&base);
+    let ws = match try_ws_signaling(&ws_url, &base, cookie.as_deref(), &pc, &offer_b64).await {
+        Ok(ws) => Some(ws),
+        Err(e) => {
+            tracing::warn!("WebSocket signaling failed ({e:#}), trying /webrtc/session");
+            legacy_http_signaling(&http, &base, cookie.as_deref(), &offer_b64, &pc)
+                .await
+                .context("HTTP signaling failed")?;
+            None
+        }
+    };
+
+    // Keep reading the WebSocket for late, trickled ICE candidates from the device.
+    let ws_task = ws.map(|mut ws| {
+        let pc = pc.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = ws.next().await {
+                match msg {
+                    Ok(Message::Text(text)) => {
+                        let text = text.to_string();
+                        if text == "ping" {
+                            let _ = ws.send(Message::Text("pong".into())).await;
+                            continue;
+                        }
+                        if let Some(candidate) = parse_candidate_message(&text) {
+                            if let Err(e) = pc.add_ice_candidate(candidate).await {
+                                tracing::debug!("add remote candidate: {e}");
+                            }
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        })
+    });
+
+    // Start video decoding as soon as the device sends its video track.
+    let stats = Arc::new(VideoStats::default());
+    let mut video_task = {
+        let stats = stats.clone();
+        let shared = shared.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let track = track_rx
+                .recv()
+                .await
+                .context("video track channel closed")?;
+            video_loop(track, shared, ctx, stats).await
+        })
+    };
+
+    // Wait for the rpc data channel to open.
+    set_status(shared, ctx, "Waiting for data channel...".to_string());
+    let opened = timeout(Duration::from_secs(15), async {
+        loop {
+            match rpc.poll().await {
+                Some(DataChannelEvent::OnOpen) => return Some(true),
+                Some(DataChannelEvent::OnClose) | None => return Some(false),
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    if !matches!(opened, Ok(Some(true))) {
+        if let Some(task) = ws_task {
+            task.abort();
+        }
+        video_task.abort();
+        let _ = video_task.await;
+        let _ = timeout(Duration::from_secs(2), pc.close()).await;
+        bail!(if opened.is_err() {
+            "data channel open timed out"
+        } else {
+            "data channel closed before it opened"
+        });
+    }
+
+    // Drop stale input events that piled up while disconnected.
+    while input_rx.try_recv().is_ok() {}
+
+    *shared.cursor.lock().unwrap() = Default::default();
+    shared.connected.store(true, Ordering::Relaxed);
+    let connected_at = Instant::now();
+    let mut watchdog = interval(Duration::from_millis(500));
+    let mut last_health = None;
+    let mut hdmi = None;
+    let mut hdmi_resumed = None;
+    let mut last_packets = 0;
+    let mut rpc_id: u64 = 0;
+
+    let result: Result<()> = loop {
+        tokio::select! {
+            ended = &mut video_task => {
+                break Err(match ended {
+                    Ok(Ok(())) => anyhow!("video track ended"),
+                    Ok(Err(e)) => e.context("video receiver stopped"),
+                    Err(e) => anyhow!("video task stopped: {e}"),
+                });
+            }
+            _ = watchdog.tick() => {
+                let age = shared.frame_age();
+                let state = health(age);
+                let packets = stats.packets.load(Ordering::Relaxed);
+                let recent = packets.saturating_sub(last_packets);
+                last_packets = packets;
+                if last_health != Some(state) {
+                    let status = match state {
+                        VideoHealth::Waiting => "Control connected. Waiting for the first video frame…".into(),
+                        VideoHealth::Live => format!("Video live · {base}"),
+                        VideoHealth::Stalled => "Video stalled. Requesting a keyframe…".into(),
+                    };
+                    set_status(shared,ctx,status);
+                    last_health=Some(state);
+                }
+                let elapsed = age.unwrap_or_else(||connected_at.elapsed());
+                // Keep the control channel alive while HDMI is explicitly offline.
+                if state == VideoHealth::Live { hdmi_resumed = None; }
+                let reacquiring = hdmi_resumed.is_some_and(|at: Instant| at.elapsed() < STARTUP_LIMIT);
+                let reconnect = hdmi != Some(false) && !reacquiring && needs_reconnect(age,connected_at.elapsed());
+                if elapsed >= STALE && (!stats.recovering.swap(true,Ordering::AcqRel) || reconnect) {
+                    let line = format!("Video {} · HDMI {} · RTP {packets} (+{recent} last tick) · lost {} · late/duplicate {} · decoded {} · errors {} · queue drops {} · keyframe requests {}",
+                        if reconnect {"timeout"} else {"recovery"}, match hdmi {Some(true)=>"ready", Some(false)=>"offline",None=>"unknown"},
+                        stats.gaps.load(Ordering::Relaxed), stats.out_of_order.load(Ordering::Relaxed),stats.decoded.load(Ordering::Relaxed),stats.decode_errors.load(Ordering::Relaxed),stats.dropped.load(Ordering::Relaxed),stats.pli.load(Ordering::Relaxed));
+                    tracing::warn!("{line}");
+                    *shared.video_diagnostic.lock().unwrap() = Some(line);
+                    ctx.request_repaint();
+                }
+                if reconnect {
+                    break Err(anyhow!(if age.is_some() {"video stalled for 15 s"} else {"no video after 18 s"}));
+                }
+            }
+            maybe_event = rpc.poll() => {
+                match maybe_event {
+                    Some(DataChannelEvent::OnClose) | None => break Err(anyhow!("data channel closed")),
+                    Some(DataChannelEvent::OnMessage(msg)) => {
+                        if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&msg.data) {
+                            if event["method"] == "videoInputState" {
+                                let input = &event["params"];
+                                if let Some(ready) = input["ready"].as_bool() {
+                                    if ready && hdmi == Some(false) { hdmi_resumed = Some(Instant::now()); }
+                                    hdmi = Some(ready);
+                                }
+                                tracing::debug!("HDMI ready={} {}x{} at {} Hz", input["ready"],input["width"],input["height"],input["fps"]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            changed = state_rx.changed() => {
+                if changed.is_err() {
+                    break Err(anyhow!("peer connection ended"));
+                }
+                let state = *state_rx.borrow();
+                if matches!(state, Some(RTCPeerConnectionState::Failed) | Some(RTCPeerConnectionState::Closed)) {
+                    break Err(anyhow!("peer connection {:?}", state.unwrap()));
+                }
+            }
+            maybe_input = input_rx.recv() => {
+                let Some(event) = maybe_input else { break Ok(()); };
+                rpc_id = rpc_id.wrapping_add(1);
+                let (method, params) = match &event {
+                    InputEvent::Keyboard { modifier, keys } => {
+                        ("keyboardReport", serde_json::json!({"modifier": modifier, "keys": keys}))
+                    }
+                    InputEvent::AbsMouse { x, y, buttons } => {
+                        ("absMouseReport", serde_json::json!({"x": x, "y": y, "buttons": buttons}))
+                    }
+                    InputEvent::Wheel { x, y } => {
+                        ("wheelReport", serde_json::json!({"wheelY": y, "wheelX": x}))
+                    }
+                };
+                tracing::debug!("send input: {method} {params}");
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": method,
+                    "params": params,
+                });
+                if let Err(e) = rpc.send_text(&request.to_string()).await {
+                    break Err(anyhow!("send input report: {e}"));
+                }
+                if let InputEvent::AbsMouse { x, y, buttons } = event {
+                    shared.cursor.lock().unwrap().report(x,y,buttons,std::time::Instant::now());
+                    ctx.request_repaint();
+                }
+            }
+        }
+    };
+
+    if let Some(task) = ws_task {
+        task.abort();
+    }
+    shared.connected.store(false, Ordering::Relaxed);
+    if !video_task.is_finished() {
+        video_task.abort();
+        let _ = video_task.await;
+    }
+    let _ = timeout(Duration::from_secs(2), pc.close()).await;
+    result
+}
+
+#[derive(Default)]
+struct VideoStats {
+    packets: AtomicU64,
+    dropped: AtomicU64,
+    recovering: AtomicBool,
+    markers: AtomicU64,
+    decoded: AtomicU64,
+    decode_errors: AtomicU64,
+    gaps: AtomicU64,
+    out_of_order: AtomicU64,
+    pli: AtomicU64,
+    queued: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+async fn video_loop(
+    track: Arc<dyn TrackRemote>,
+    shared: Arc<Shared>,
+    ctx: egui::Context,
+    stats: Arc<VideoStats>,
+) -> Result<()> {
+    let mut media_ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
+    // Set after a lost packet or a decode error. A PLI asks the device for a
+    // new keyframe so the decoder can recover.
+    let need_keyframe = Arc::new(AtomicBool::new(true));
+
+    // The WebRTC driver drops RTP packets when its small track queue is full,
+    // so this loop must only depacketize and pass complete frames on. Decoding
+    // runs in a separate task and does not block packet reading.
+    let (au_tx, mut au_rx) = mpsc::channel::<Vec<u8>>(12);
+    // Abort the decoder when this receiver is cancelled on reconnect. A
+    // detached decoder must never publish a backlog into a later session.
+    let mut decoder = tokio::task::JoinSet::new();
+    {
+        let shared = shared.clone();
+        let ctx = ctx.clone();
+        let need_keyframe = need_keyframe.clone();
+        let stats = stats.clone();
+        decoder.spawn(async move {
+            decode_loop(&mut au_rx, shared, ctx, need_keyframe, stats).await;
+        });
+    }
+
+    let mut receiver = Receiver::default();
+    let mut pli = interval(Duration::from_millis(500));
+    let mut stats_tick = interval(Duration::from_secs(2));
+    loop {
+        let deadline = receiver.deadline();
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
+            ended = decoder.join_next() => bail!("H.264 decoder stopped: {ended:?}"),
+            _ = stats_tick.tick() => {
+                tracing::debug!(
+                    "video stats: packets={} markers={} decoded={} errors={} gaps={} out_of_order={} pli={} queued={} last_error={:?}",
+                    stats.packets.load(Ordering::Relaxed),
+                    stats.markers.load(Ordering::Relaxed),
+                    stats.decoded.load(Ordering::Relaxed),
+                    stats.decode_errors.load(Ordering::Relaxed),
+                    stats.gaps.load(Ordering::Relaxed),
+                    stats.out_of_order.load(Ordering::Relaxed),
+                    stats.pli.load(Ordering::Relaxed),
+                    stats.queued.load(Ordering::Relaxed),
+                    *stats.last_error.lock().unwrap(),
+                );
+            }
+            maybe_event = track.poll() => {
+                match maybe_event {
+                    Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
+                        stats.packets.fetch_add(1, Ordering::Relaxed);
+                        if media_ssrc != packet.header.ssrc {
+                            media_ssrc = packet.header.ssrc;
+                            receiver = Receiver::default();
+                            need_keyframe.store(true,Ordering::Release);
+                        }
+                        if !receiver.push(packet,Instant::now()) {
+                            stats.out_of_order.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Some(TrackRemoteEvent::OnEnded) | None => {
+                        tracing::info!("video track ended");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            _ = pli.tick() => {
+                // JetKVM sends a keyframe when it gets a PLI. Ask for one until
+                // the first frame, and again after a lost packet or decode error.
+                // A frozen stream can have neither sequence gaps nor errors.
+                if need_keyframe.load(Ordering::Acquire)
+                    || shared.frame_age().is_none_or(|age|age >= Duration::from_secs(1)) {
+                    stats.pli.fetch_add(1, Ordering::Relaxed);
+                    let _ = track
+                        .write_rtcp(vec![
+                            Box::new(PictureLossIndication { sender_ssrc: 0, media_ssrc })
+                                as Box<dyn rtc::rtcp::Packet>,
+                        ])
+                        .await;
+                }
+            }
+        }
+        while let Some(item) = receiver.pop(Instant::now()) {
+            if item.lost > 0 || item.damaged {
+                stats.gaps.fetch_add(item.lost as u64, Ordering::Relaxed);
+                need_keyframe.store(true, Ordering::Release);
+            }
+            if let Some(frame) = item.frame {
+                stats.markers.fetch_add(1, Ordering::Relaxed);
+                if let Ok(permit) = au_tx.try_reserve() {
+                    stats.queued.fetch_add(1, Ordering::Relaxed);
+                    permit.send(frame);
+                } else {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    need_keyframe.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+    decoder.shutdown().await;
+    Ok(())
+}
+
+async fn decode_loop(
+    au_rx: &mut mpsc::Receiver<Vec<u8>>,
+    shared: Arc<Shared>,
+    ctx: egui::Context,
+    need_keyframe: Arc<AtomicBool>,
+    stats: Arc<VideoStats>,
+) {
+    // Flush::Flush (the crate default) resets the decoder after an IDR frame,
+    // so the next P-frames fail with "no parameter sets". Use NoFlush instead.
+    let create_decoder = || {
+        openh264::decoder::Decoder::with_api_config(
+            openh264::OpenH264API::from_source(),
+            openh264::decoder::DecoderConfig::new()
+                .flush_after_decode(openh264::decoder::Flush::NoFlush),
+        )
+    };
+    let mut decoder = match create_decoder() {
+        Ok(decoder) => decoder,
+        Err(e) => {
+            tracing::warn!("cannot create OpenH264 decoder: {e}");
+            return;
+        }
+    };
+    let mut got_frame = false;
+    // Converting 1080p YUV to RGBA costs more than decoding. Publish frames to
+    // the window at about 30 fps, but still decode every frame so P-frames keep
+    // their references and the decode queue stays empty.
+    let publish_interval = Duration::from_millis(33);
+    let mut last_publish: Option<std::time::Instant> = None;
+    while let Some(au) = au_rx.recv().await {
+        stats.queued.fetch_sub(1, Ordering::Relaxed);
+        let is_idr = au_has_nal_type(&au, 5);
+        // Only reset on self-contained keyframes: an IDR without SPS/PPS
+        // still needs the old decoder's parameter sets.
+        if is_idr
+            && stats.recovering.load(Ordering::Acquire)
+            && au_has_nal_type(&au, 7)
+            && au_has_nal_type(&au, 8)
+        {
+            if let Ok(fresh) = create_decoder() {
+                decoder = fresh;
+            }
+        }
+        match decoder.decode(&au) {
+            Ok(Some(yuv)) => {
+                stats.decoded.fetch_add(1, Ordering::Relaxed);
+                stats.recovering.store(false, Ordering::Release);
+                if is_idr {
+                    need_keyframe.store(false, Ordering::Release);
+                }
+                let publish = last_publish
+                    .map(|t| t.elapsed() >= publish_interval)
+                    .unwrap_or(true);
+                if publish {
+                    let (width, height) = yuv.dimensions();
+                    if width > 0 && height > 0 {
+                        let mut rgba = vec![0u8; width * height * 4];
+                        yuv.write_rgba8(&mut rgba);
+                        let frame = Arc::new(VideoFrame {
+                            width,
+                            height,
+                            rgba,
+                            decoded_at: std::time::Instant::now(),
+                        });
+                        *shared.frame.lock().unwrap() = Some(frame);
+                        shared.frame_gen.fetch_add(1, Ordering::Release);
+                        last_publish = Some(std::time::Instant::now());
+                        if !got_frame {
+                            tracing::info!("first decoded video frame: {width}x{height}");
+                            got_frame = true;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                need_keyframe.store(true, Ordering::Release);
+                *stats.last_error.lock().unwrap() = Some(e.to_string());
+                tracing::debug!("H.264 decode error (kept going): {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn video_watchdog_allows_slow_start_and_reconnects_on_stall() {
+    let secs = Duration::from_secs;
+    assert_eq!(health(None), VideoHealth::Waiting);
+    assert!(!needs_reconnect(None, secs(5)));
+    assert!(needs_reconnect(None, STARTUP_LIMIT));
+    assert_eq!(health(Some(secs(2))), VideoHealth::Stalled);
+    assert!(!needs_reconnect(Some(secs(2)), secs(60)));
+    assert!(!needs_reconnect(Some(secs(6)), secs(60)));
+    assert!(needs_reconnect(Some(RECOVER_AFTER), secs(60)));
+    assert_eq!(health(Some(Duration::ZERO)), VideoHealth::Live);
+    assert!(!needs_reconnect(Some(Duration::ZERO), secs(60)));
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "connects to configured JetKVM to verify video, without sending input"]
+async fn live_video() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("jetkvm_remote::jetkvm=debug")
+        .try_init();
+    let config = Config::load(std::path::Path::new("config.toml"))?;
+    let shared = Arc::new(Shared::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let ctx = egui::Context::default();
+    let monitor = async {
+        let mut active = 0;
+        let mut last = 0;
+        for _ in 0..65 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let count = shared.frame_gen.load(Ordering::Acquire);
+            println!(
+                "{} | published {} (+{})",
+                shared.status.lock().unwrap(),
+                count,
+                count - last
+            );
+            if shared.connected.load(Ordering::Relaxed) {
+                if count > last {
+                    active += 1;
+                } else {
+                    active = 0;
+                }
+                if active >= 30 {
+                    break;
+                }
+            }
+            last = count;
+        }
+        assert_eq!(active, 30, "Expected 30 consecutive seconds of fresh video");
+        drop(tx);
+    };
+    let ((), ()) = timeout(Duration::from_secs(70), async {
+        tokio::try_join!(run_connection(&config, &shared, &mut rx, &ctx), async {
+            monitor.await;
+            Ok::<_, anyhow::Error>(())
+        })
+    })
+    .await??;
+    anyhow::ensure!(
+        shared.frame_gen.load(Ordering::Acquire) > 1 && shared.video_health() == VideoHealth::Live,
+        "No sustained video"
+    );
+    Ok(())
+}
+
+/// Returns true if an Annex B access unit contains a NAL unit of the given type.
+fn au_has_nal_type(au: &[u8], nal_type: u8) -> bool {
+    au.windows(5)
+        .any(|w| w[..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == nal_type)
+}
+
+fn to_ws_url(base: &str) -> String {
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    };
+    format!("{ws_base}/webrtc/signaling/client")
+}
+
+async fn try_ws_signaling(
+    ws_url: &str,
+    origin: &str,
+    cookie: Option<&str>,
+    pc: &Arc<dyn PeerConnection>,
+    offer_b64: &str,
+) -> Result<Ws> {
+    let mut request = ws_url.into_client_request()?;
+    request
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_str(origin)?);
+    if let Some(cookie) = cookie {
+        request
+            .headers_mut()
+            .insert("Cookie", HeaderValue::from_str(cookie)?);
+    }
+    let (mut ws, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .context("open signaling WebSocket")?;
+
+    let offer_msg = serde_json::json!({ "type": "offer", "data": { "sd": offer_b64 } });
+    ws.send(Message::Text(offer_msg.to_string().into()))
+        .await
+        .context("send offer")?;
+
+    let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    loop {
+        let msg = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .map_err(|_| anyhow!("timed out waiting for WebRTC answer"))?
+            .ok_or_else(|| anyhow!("signaling WebSocket closed"))??;
+
+        let text = match msg {
+            Message::Text(text) => text.to_string(),
+            Message::Close(_) => bail!("signaling WebSocket closed"),
+            _ => continue,
+        };
+        if text == "ping" {
+            let _ = ws.send(Message::Text("pong".into())).await;
+            continue;
+        }
+        if text == "pong" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "answer" => {
+                let answer_value = &value["data"];
+                let sdp_json = decode_sdp_json(answer_value)?;
+                let description: RTCSessionDescription = serde_json::from_value(sdp_json)?;
+                pc.set_remote_description(description)
+                    .await
+                    .context("set remote description")?;
+                for candidate in early_candidates.drain(..) {
+                    let _ = pc.add_ice_candidate(candidate).await;
+                }
+                // The caller keeps reading the socket for trickled candidates.
+                return Ok(ws);
+            }
+            "new-ice-candidate" => {
+                // The device can send a candidate before its answer.
+                if let Some(candidate) = candidate_from_value(&value["data"]) {
+                    early_candidates.push(candidate);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn legacy_http_signaling(
+    http: &reqwest::Client,
+    base: &str,
+    cookie: Option<&str>,
+    offer_b64: &str,
+    pc: &Arc<dyn PeerConnection>,
+) -> Result<()> {
+    let mut request = http
+        .post(format!("{base}/webrtc/session"))
+        .json(&serde_json::json!({ "sd": offer_b64 }));
+    if let Some(cookie) = cookie {
+        request = request.header("Cookie", cookie);
+    }
+    let response = request.send().await.context("POST /webrtc/session")?;
+    if !response.status().is_success() {
+        bail!("/webrtc/session returned HTTP {}", response.status());
+    }
+    let body: serde_json::Value = response.json().await.context("parse session response")?;
+    let sdp_json = decode_sdp_json(&body["sd"])?;
+    let description: RTCSessionDescription = serde_json::from_value(sdp_json)?;
+    pc.set_remote_description(description)
+        .await
+        .context("set remote description")?;
+    Ok(())
+}
+
+/// Decode the base64-encoded SDP JSON that JetKVM sends in answer messages.
+/// `data` is either a base64 string or an object with an `sd` field.
+fn decode_sdp_json(data: &serde_json::Value) -> Result<serde_json::Value> {
+    let encoded = match data {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(map) => map
+            .get("sd")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("signaling data has no sd field"))?
+            .to_string(),
+        _ => bail!("unexpected signaling data"),
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .context("decode base64 SDP")?;
+    serde_json::from_slice(&bytes).context("parse SDP JSON")
+}
+
+fn candidate_from_value(value: &serde_json::Value) -> Option<RTCIceCandidateInit> {
+    let raw = match value {
+        serde_json::Value::String(s) => s.clone(),
+        _ => value
+            .get("candidate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+    if raw.is_empty() {
+        return None; // end-of-candidates marker
+    }
+    Some(RTCIceCandidateInit {
+        candidate: raw,
+        sdp_mid: value
+            .get("sdpMid")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        sdp_mline_index: value
+            .get("sdpMLineIndex")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u16),
+        username_fragment: value
+            .get("usernameFragment")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        ..Default::default()
+    })
+}
+
+fn parse_candidate_message(text: &str) -> Option<RTCIceCandidateInit> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if value.get("type").and_then(|v| v.as_str()) != Some("new-ice-candidate") {
+        return None;
+    }
+    candidate_from_value(&value["data"])
+}
