@@ -17,6 +17,9 @@ llm_base_url = "https://openrouter.ai/api/v1"
 llm_model = "meta/muse-ember-1.1"
 # LLM_API_KEY overrides this setting. Leave blank for keyless local servers.
 llm_api_key = ""
+# Optional GPT-Live-1.2 voice commands and visual waits in AI mode.
+# OPENAI_API_KEY overrides this key. Start Live or its shortcut enables the mic, spoken replies and video during visual waits.
+openai_api_key = ""
 # Optional fallback USD / million tokens when the API omits usage.cost.
 # Set both to your model's actual rates. Provider charges take precedence.
 # llm_input_usd_per_million = 1.0

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>JetKVM Remote</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.jetdive.jetkvm-remote</string>
+	<key>CFBundleName</key>
+	<string>JetKVM Remote</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>APP_VERSION</string>
+	<key>CFBundleVersion</key>
+	<string>APP_VERSION</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>JetKVM Remote connects to your configured JetKVM to display video and forward keyboard and mouse input.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>While Live is connected, JetKVM Remote sends microphone audio to OpenAI GPT-Live for voice commands.</string>
+</dict>
+</plist>

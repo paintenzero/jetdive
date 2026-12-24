@@ -65,6 +65,25 @@ fn health(age: Option<Duration>) -> VideoHealth {
     }
 }
 
+// HDMI may still report the last resolution after the host display sleeps.
+fn video_hint(
+    state: VideoHealth,
+    no_signal: bool,
+    hdmi: Option<bool>,
+    elapsed: Duration,
+    packets: u64,
+) -> Option<&'static str> {
+    if state == VideoHealth::Live {
+        None
+    } else if no_signal {
+        Some("No HDMI signal. Waiting for the host display…")
+    } else if hdmi == Some(true) && packets == 0 && elapsed >= STALE {
+        Some("HDMI ready, but JetKVM is sending no video packets.")
+    } else {
+        None
+    }
+}
+
 fn reconnect_reason(
     age: Option<Duration>,
     connected_for: Duration,
@@ -134,10 +153,57 @@ fn set_status(shared: &Shared, ctx: &egui::Context, text: impl Into<String>) {
 /// Input events that the GUI sends to the JetKVM data channel.
 #[derive(Debug, Clone)]
 pub enum InputEvent {
+    Agent {
+        cancelled: Arc<AtomicBool>,
+        report: Box<InputEvent>,
+    },
     EnableAudio,
-    Keyboard { modifier: u8, keys: Vec<u8> },
-    AbsMouse { x: u16, y: u16, buttons: u8 },
-    Wheel { x: i16, y: i16 },
+    Keyboard {
+        modifier: u8,
+        keys: Vec<u8>,
+    },
+    AbsMouse {
+        x: u16,
+        y: u16,
+        buttons: u8,
+    },
+    Wheel {
+        x: i16,
+        y: i16,
+    },
+}
+
+// A command can be cancelled while the data channel is still draining.
+// Discard stale input, but always release a transmitted press at its last
+// transmitted position, never at the cancelled drag destination.
+#[derive(Default)]
+pub(crate) struct InputFilter {
+    held: Option<(u16, u16)>,
+}
+
+impl InputFilter {
+    pub fn dispatch(&mut self, input: InputEvent) -> Option<InputEvent> {
+        let InputEvent::Agent { cancelled, report } = input else {
+            return Some(input);
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return match *report {
+                InputEvent::Keyboard {
+                    modifier: 0,
+                    ref keys,
+                } if keys.is_empty() => Some(*report),
+                InputEvent::AbsMouse { buttons: 0, .. } => self
+                    .held
+                    .take()
+                    .map(|(x, y)| InputEvent::AbsMouse { x, y, buttons: 0 }),
+                _ => None,
+            };
+        }
+        if let InputEvent::AbsMouse { x, y, buttons } = *report {
+            self.held = (buttons != 0).then_some((x, y));
+        }
+        Some(*report)
+    }
 }
 
 // JetKVM HID RPC v1. A successful handshake selects one transport for the
@@ -157,6 +223,13 @@ async fn negotiate_pointer(hid: &dyn DataChannel) -> Result<()> {
     })
     .await
     .context("HID handshake timed out")?
+}
+
+fn display_wake_request() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": "wake-display", "method": "relMouseReport",
+        "params": {"dx": 1, "dy": 0, "buttons": 0}
+    })
 }
 
 fn pointer_report(x: u16, y: u16, buttons: u8) -> [u8; 10] {
@@ -184,6 +257,7 @@ async fn send_input(
     }
 
     let (method, params) = match event {
+        InputEvent::Agent { .. } => bail!("Unfiltered agent input"),
         InputEvent::Keyboard { modifier, keys } => (
             "keyboardReport",
             serde_json::json!({"modifier": modifier, "keys": keys}),
@@ -277,7 +351,7 @@ pub fn spawn_worker(
             rt.block_on(async move {
                 let mut input_rx = input_rx;
                 loop {
-                    let result = run_connection(&config, &shared, &mut input_rx, &ctx).await;
+                    let result = run_connection(&config, &shared, &mut input_rx, &ctx, true).await;
                     shared.connected.store(false, Ordering::Relaxed);
                     *shared.frame.lock().unwrap() = None;
                     let detail = match result {
@@ -301,6 +375,33 @@ pub fn spawn_worker(
     }
 }
 
+pub(crate) async fn peer(
+    socket: std::net::UdpSocket,
+    media: WebrtcMediaEngine,
+    registry: Registry,
+    handler: Arc<dyn PeerConnectionEventHandler>,
+) -> Result<Arc<dyn PeerConnection>> {
+    let runtime = webrtc::runtime::default_runtime().context("missing WebRTC runtime")?;
+    let provider = webrtc::peer_connection::crypto::default_provider()
+        .map_err(|e| anyhow!("WebRTC provider: {e}"))?;
+    let mux = webrtc::peer_connection::transport::udp_mux::UDPMuxDefault::new(
+        runtime.clone(),
+        socket,
+        provider,
+    )?;
+    let pc_impl = PeerConnectionBuilder::<&'static str>::new()
+        .with_runtime(runtime)
+        .with_udp_mux(mux)
+        .with_configuration(RTCConfigurationBuilder::new().build())
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_handler(handler)
+        .build()
+        .await
+        .context("build peer connection")?;
+    Ok(Arc::new(pc_impl))
+}
+
 /// Build the WebRTC peer connection and the RPC data channel, then serve input
 /// events until the connection fails or closes.
 async fn run_connection(
@@ -308,6 +409,7 @@ async fn run_connection(
     shared: &Arc<Shared>,
     input_rx: &mut mpsc::UnboundedReceiver<InputEvent>,
     ctx: &egui::Context,
+    wake_on_connect: bool,
 ) -> Result<()> {
     let base = config.url.trim_end_matches('/').to_string();
     set_status(shared, ctx, format!("Connecting to {base}..."));
@@ -410,25 +512,7 @@ async fn run_connection(
         tracing::warn!("UDP buffer unchanged: {e}");
     }
     tracing::debug!("WebRTC UDP receive buffer: {:?}", sock.recv_buffer_size());
-    let runtime = webrtc::runtime::default_runtime().context("missing WebRTC runtime")?;
-    let provider = webrtc::peer_connection::crypto::default_provider()
-        .map_err(|e| anyhow!("WebRTC provider: {e}"))?;
-    let mux = webrtc::peer_connection::transport::udp_mux::UDPMuxDefault::new(
-        runtime.clone(),
-        socket,
-        provider,
-    )?;
-    let pc_impl = PeerConnectionBuilder::<&'static str>::new()
-        .with_runtime(runtime)
-        .with_udp_mux(mux)
-        .with_configuration(RTCConfigurationBuilder::new().build())
-        .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .with_handler(handler)
-        .build()
-        .await
-        .context("build peer connection")?;
-    let pc: Arc<dyn PeerConnection> = Arc::new(pc_impl);
+    let pc = peer(socket, media, registry, handler).await?;
 
     let rpc = pc
         .create_data_channel("rpc", None)
@@ -563,6 +647,17 @@ async fn run_connection(
         });
     }
 
+    // A sleeping display may send no RTP at all. Wake it once per connection
+    // as soon as RPC opens, before waiting for video or forwarding user input.
+    if wake_on_connect {
+        let request = display_wake_request();
+        if let Err(e) = rpc.send_text(&request.to_string()).await {
+            tracing::warn!("Initial pointer movement failed: {e}");
+        } else {
+            tracing::debug!("Sent one relative pointer movement on connect");
+        }
+    }
+
     let use_hid = match negotiate_pointer(hid.as_ref()).await {
         Ok(()) => {
             tracing::info!("Using ordered JetKVM HID RPC v1 for pointer reports");
@@ -582,19 +677,22 @@ async fn run_connection(
     let connected_at = Instant::now();
     let mut watchdog = interval(Duration::from_millis(500));
     let mut last_health = None;
+    let mut no_signal = false;
     let mut hdmi = None;
     let mut hdmi_resumed = None;
     let mut last_packets = 0;
     let mut rpc_id: u64 = 0;
+    let mut filter = InputFilter::default();
     // Older firmware may ignore these read-only diagnostics. Never block
-    // session startup waiting for an audio configuration response.
+    // session startup waiting for a configuration response.
     for (id, method) in [
+        ("video-state", "getVideoState"),
         ("usb-audio", "getUsbDevices"),
         ("stream-audio", "getAudioConfig"),
     ] {
         let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}});
         if let Err(e) = rpc.send_text(&request.to_string()).await {
-            tracing::debug!("Audio status unavailable: {e}");
+            tracing::debug!("{method} unavailable: {e}");
         }
     }
 
@@ -622,16 +720,19 @@ async fn run_connection(
                 let packets = stats.packets.load(Ordering::Relaxed);
                 let recent = packets.saturating_sub(last_packets);
                 last_packets = packets;
-                if last_health != Some(state) {
-                    let status = match state {
-                        VideoHealth::Waiting => "Control connected. Waiting for the first video frame…".into(),
-                        VideoHealth::Live => format!("Video live · {base}"),
-                        VideoHealth::Stalled => "Video stalled. Requesting a keyframe…".into(),
+                let elapsed = age.unwrap_or_else(||connected_at.elapsed());
+                let hint = video_hint(state, no_signal, hdmi, elapsed, packets);
+                let health_key = (state, hint);
+                if last_health != Some(health_key) {
+                    let status = match (state, hint) {
+                        (_, Some(hint)) => hint.into(),
+                        (VideoHealth::Waiting, _) => "Control connected. Waiting for the first video frame…".into(),
+                        (VideoHealth::Live, _) => format!("Video live · {base}"),
+                        (VideoHealth::Stalled, _) => "Video stalled. Requesting a keyframe…".into(),
                     };
                     set_status(shared,ctx,status);
-                    last_health=Some(state);
+                    last_health=Some(health_key);
                 }
-                let elapsed = age.unwrap_or_else(||connected_at.elapsed());
                 // Keep the control channel alive while HDMI is explicitly offline.
                 if state == VideoHealth::Live { hdmi_resumed = None; }
                 let reacquiring = hdmi_resumed.is_some_and(|at: Instant| at.elapsed() < STARTUP_LIMIT);
@@ -639,7 +740,11 @@ async fn run_connection(
                 let failing = failures.as_ref().is_some_and(|f| f.sustained(Instant::now()));
                 let reconnect = reconnect_reason(age, connected_at.elapsed(), hdmi, reacquiring, failing);
                 if (elapsed >= STALE && !stats.recovering.swap(true,Ordering::AcqRel)) || reconnect.is_some() {
-                    let line = stats.diagnostic(hdmi, packets, recent, reconnect, failures.as_ref());
+                    let mut line = stats.diagnostic(hdmi, packets, recent, reconnect, failures.as_ref());
+                    if let Some(hint) = hint {
+                        line.push_str(" · ");
+                        line.push_str(hint);
+                    }
                     tracing::warn!("{line}");
                     *shared.video_diagnostic.lock().unwrap() = Some(line);
                     ctx.request_repaint();
@@ -669,16 +774,20 @@ async fn run_connection(
                                     let _ = rpc.send_text(&query.to_string()).await;
                                 }
                             }
-                            if event["method"] == "videoInputState" {
-                                let input = &event["params"];
+                            if event["id"] == "wake-display" && !event["error"].is_null() {
+                                tracing::warn!("JetKVM rejected the initial pointer movement");
+                            }
+                            if event["method"] == "videoInputState" || (event["id"] == "video-state" && hdmi.is_none()) {
+                                let input = if event["id"] == "video-state" { &event["result"] } else { &event["params"] };
                                 if let Some(ready) = input["ready"].as_bool() {
+                                    no_signal = !ready && input["error"] == "no_signal";
                                     if ready && hdmi == Some(false) {
                                         hdmi_resumed = Some(Instant::now());
                                         stats.failures.lock().unwrap().take();
                                     }
                                     hdmi = Some(ready);
                                 }
-                                tracing::debug!("HDMI ready={} {}x{} at {} Hz", input["ready"],input["width"],input["height"],input["fps"]);
+                                tracing::debug!("HDMI ready={} {}x{} at {} Hz streaming={} error={}", input["ready"],input["width"],input["height"],input["fps"],input["streaming"],input["error"]);
                             }
                         }
                     }
@@ -696,6 +805,7 @@ async fn run_connection(
             }
             maybe_input = input_rx.recv() => {
                 let Some(event) = maybe_input else { break Ok(()); };
+                let Some(event) = filter.dispatch(event) else { continue };
                 rpc_id = rpc_id.wrapping_add(1);
                 let pointer = use_hid.then_some(hid.as_ref());
                 if let Err(e) = send_input(rpc.as_ref(), pointer, rpc_id, &event).await {
@@ -1019,6 +1129,28 @@ async fn decode_loop(
 }
 
 #[test]
+fn startup_pointer_motion_is_relative_and_button_free() {
+    let request = display_wake_request();
+    assert_eq!(request["method"], "relMouseReport");
+    assert_eq!(
+        request["params"],
+        serde_json::json!({"dx":1,"dy":0,"buttons":0})
+    );
+}
+
+#[test]
+fn video_status_distinguishes_no_signal_and_no_packets_from_decode_errors() {
+    use VideoHealth::{Live, Stalled, Waiting};
+    assert!(video_hint(Waiting, true, Some(false), Duration::ZERO, 0).is_some());
+    assert!(video_hint(Stalled, true, Some(false), STALE, 30).is_some());
+    assert!(video_hint(Waiting, false, Some(true), STALE, 0).is_some());
+    assert!(video_hint(Waiting, false, Some(true), Duration::ZERO, 0).is_none());
+    assert!(video_hint(Waiting, false, Some(true), STALE, 397).is_none());
+    assert!(video_hint(Waiting, false, None, STALE, 0).is_none());
+    assert!(video_hint(Live, true, Some(false), STALE, 0).is_none());
+}
+
+#[test]
 fn video_watchdog_allows_slow_start_and_reconnects_on_stall() {
     let secs = Duration::from_secs;
     let needs_reconnect =
@@ -1139,6 +1271,18 @@ fn offline_hdmi_and_live_video_do_not_trigger_decoder_reconnects() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "connects to configured JetKVM to verify video, without sending input"]
 async fn live_video() -> Result<()> {
+    verify_stream(false).await
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "moves the remote pointer one step on connect and checks live video"]
+async fn wake_and_check_video() -> Result<()> {
+    verify_stream(true).await
+}
+
+#[cfg(test)]
+async fn verify_stream(wake_on_connect: bool) -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("jetkvm_remote::jetkvm=debug,jetkvm_remote::audio=debug")
         .try_init();
@@ -1160,6 +1304,9 @@ async fn live_video() -> Result<()> {
                 shared.audio.status().1
             );
             if shared.connected.load(Ordering::Relaxed) {
+                if let Some(line) = shared.video_diagnostic.lock().unwrap().take() {
+                    println!("{line}");
+                }
                 if count > last {
                     active += 1;
                 } else {
@@ -1175,10 +1322,13 @@ async fn live_video() -> Result<()> {
         drop(tx);
     };
     let ((), ()) = timeout(Duration::from_secs(70), async {
-        tokio::try_join!(run_connection(&config, &shared, &mut rx, &ctx), async {
-            monitor.await;
-            Ok::<_, anyhow::Error>(())
-        })
+        tokio::try_join!(
+            run_connection(&config, &shared, &mut rx, &ctx, wake_on_connect),
+            async {
+                monitor.await;
+                Ok::<_, anyhow::Error>(())
+            }
+        )
     })
     .await??;
     anyhow::ensure!(

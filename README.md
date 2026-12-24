@@ -14,8 +14,7 @@ including fast double-clicks and drags.
 - A JetKVM running firmware 0.5.12 or newer (Mini: 0.5.25 or newer).
 - macOS with CoreAudio or Linux with Wayland or X11 and ALSA development
   headers (`libasound2-dev` on Debian or Ubuntu).
-- A C++ compiler and `make`. OpenH264 is compiled from source by the
-  `openh264` crate.
+- A C++ compiler, CMake and `make` for the Opus and OpenH264 codecs.
 
 ## Build and run
 
@@ -28,6 +27,10 @@ $EDITOR config.toml                  # set the JetKVM URL
 
 Use another config file with `--config path/to/config.toml`. Run `jetkvm-remote --version` to check the build.
 
+On macOS, run `./macos/package.sh` to build and ad hoc sign
+`target/release/JetKVM Remote.app` with the microphone permission description.
+The launcher looks for `config.toml` in the project root or beside the app.
+
 The local cursor overlay shows where mouse reports are sent, not a cursor position
 read back from the target OS. Each press leaves a ring for 0.5 seconds (cyan for
 left, amber for right). In AI mode the pointer starts at the estimated screen
@@ -38,14 +41,17 @@ without sending a click. The overlay isn't included in frames sent to AI.
 
 If the top bar shows **Enable audio**, click it to turn on streaming for
 connected clients. JetKVM saves this setting. Once enabled, the **Audio**
-checkbox mutes or unmutes playback on this computer only. Hover for details.
+checkbox mutes or unmutes playback on this computer only. The slider beside
+it adjusts JetKVM sound from 0% to 100%. The viewer remembers this level
+for each JetKVM address. Muting preserves the selected level. The slider
+leaves system volume, microphone input and AI voice playback unchanged.
 
 If you see **USB Audio off** or **No audio track**, check the
 [JetKVM audio settings](https://jetkvm.com/changelog/jetkvm-0.5.9).
 Allow USB Audio under USB Devices, enable streaming and reconnect.
 If **Audio waiting** persists, check that the remote computer sends sound to
-JetKVM's USB audio output. The client never grants USB permissions or captures
-your microphone.
+JetKVM's USB audio output. The client never grants USB permissions. The local
+microphone is controlled separately in AI mode.
 
 Event timestamps use the viewer computer's local time, including the offset
 that applied when each saved event occurred. Drag across text and press
@@ -60,6 +66,15 @@ describe a task (e.g. `Open Notepad and write a haiku about snow`) and press
 irreversible actions. Supervise it: models can misread a screen or follow
 misleading content. **Stop** cancels the task; **Esc** also returns to Direct.
 Both release held keys and mouse buttons. Local input isn't forwarded in AI mode.
+
+While the planner is running, type a correction and press **Send** or **Enter**.
+A new command interrupts the current action, including typing, dragging, a
+Dexter prediction, web research or a pending model response. The app drops
+queued input from the old command, releases held keys and buttons and checks a
+fresh frame. The latest command becomes the active task. Earlier requests
+provide context for compatible follow-ups. The app cannot undo input already
+sent to JetKVM. Releasing a drag can drop the item at its current position.
+
 Tasks have no overall time limit. The app ignores `agent_timeout_seconds` in
 older configurations. The step limit and individual request timeouts still
 apply, including a 45-second timeout for each mouse action.
@@ -67,7 +82,7 @@ apply, including a 45-second timeout for each mouse action.
 Each step sends the task, selected history, learned tips, recent actions and a
 fresh JPEG of the remote display to the configured vision model via OpenAI-style
 `POST /chat/completions`. Each turn requires exactly one native function call
-(`keys`, `type`, `mouse`, `scroll`, `wait`, `finish`, `blocked`, or an available
+(`keys`, `type`, `mouse`, `scroll`, `wait` or `wait_until`, `finish`, `blocked`, or an available
 web tool). Assistant text is never
 parsed as an action. The model decides the OS (Windows if uncertain) and
 chooses a validated keyboard shortcut sequence, US ASCII text, a mouse gesture,
@@ -114,6 +129,18 @@ non-overlapping boxes, each at most 18% of the screen width and 20% of its
 height. A changed layout or a source outside its requested region cancels
 the gesture. A failed Dexter prediction never triggers this automatically.
 
+If Dexter's network connection times out or fails, the event log shows
+**Dexter unavailable**. The next planner step can use keyboard shortcuts or
+explicitly request a left click with `click_center` on a clearly visible,
+safe target. This uses the same box size and region limits as a center
+drag. The app compares the target and its center with the latest frame.
+It can tolerate background animation when the surrounding controls stay
+stable. Two consecutive rejected gestures pause the mouse until the planner
+uses the keyboard. The app never replays the failed click. Right clicks, double
+clicks, hovering and wheel scrolling require Dexter. Each new task tries
+Dexter again on its first ordinary mouse action. If failures persist, check
+that the service is running and reachable at `dexter_url` from the Mac.
+
 Drags and mouse actions marked `animated` wait at least 2.2 seconds before
 the next observation. After two consecutive attempts with the same mouse
 gesture and no substantial visual change, the planner must change methods.
@@ -130,6 +157,59 @@ for an alternative if a sequence would repeat on the same screens. On Windows,
 the model is instructed to prefer keyboard search for launching apps. The UI shows steps, local times, inference/round-trip latency, total tokens
 and provider-reported cost when available. `ws://` is unencrypted: use only on
 a trusted network. Keep `config.toml` private.
+
+### GPT-Live voice and visual waits
+
+Set `openai_api_key` in your private `config.toml` or export `OPENAI_API_KEY`
+before launching. Use an OpenAI project key with access to
+[GPT-Live-1.2](https://developers.openai.com/api/docs/models/gpt-live-1.2).
+The planner keeps using its own provider and key. Live starts disconnected.
+
+1. Switch to **AI** with JetKVM video connected. Click **Start Live** or
+   press **⌘⇧M** on Mac (**Ctrl+Shift+M** on Linux) in the focused app.
+   Allow microphone access if prompted. Live enables microphone commands,
+   spoken replies and video during visual waits together.
+2. Wait for **Listening**, then speak normally. No wake word is required.
+   Try “Wait for the End Turn button to turn yellow, then tell me what I can play.”
+3. Check **Planner running** or **Planner idle** beside the button. In Events,
+   **You:** marks a new request and **Follow-up:** confirms the running
+   planner received a correction. Say “Stop”, “Cancel that” or “Stop Dexter”
+   to halt the task and keep Live connected. To change direction, say something
+   like “Don't play that card. End the turn instead.” A new command interrupts
+   the current action immediately after the app recognizes the request.
+4. Click **End Live** or use the same shortcut to release the microphone and
+   close the billed connection. An active task can continue. To cancel it,
+   click **Stop** or say “stop” while listening. **Esc** ends both and
+   returns to Direct. Losing video also ends both.
+
+Spoken requests use the same planner and journal as typed requests. The app
+asks GPT-Live to stay silent until it receives a result. If speech arrives
+without a planner request, the app reminds GPT-Live once. Speech alone cannot
+start a task without a Live delegation. The app also recognizes standalone
+English stop phrases locally from the microphone transcript if delegation
+is delayed. This can only cancel work. Voice recognition takes time, so use
+the **Stop** button for the fastest cancellation. If matching fails, check
+Events and repeat the command or type it.
+
+For a check specific to the remote computer, ask the planner to use its
+browser, for example “Check the public IP in the browser.” This uses the
+remote desktop even when **Web** is off. Tavily is for general research.
+The result can appear in the local journal and in spoken replies.
+
+When Live is connected, the planner calls
+`wait_until` with a visible condition. The app streams the same JetKVM feed
+at four frames per second over [WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live)
+only during that wait. It sends no webcam or direct game audio. A Live
+notification wakes the planner to verify a fresh frame. If no notification
+arrives within 15 seconds, the planner checks again. Without Live the planner
+uses timed waits. Brief settling delays after physical input still apply.
+
+Use headphones to reduce feedback. While listening, nearby speech can trigger
+actions. The app sends microphone audio, video during visual waits and planner
+results to OpenAI. It requests `store: false` and keeps no local audio recordings.
+It saves accepted command text in the local journal. Live can paraphrase
+answers. [Live session charges](https://developers.openai.com/api/docs/pricing#live-session-duration)
+apply while connected and are separate from the planner usage panel.
 
 ### Web research with Tavily
 
@@ -202,6 +282,7 @@ mock HID receiver, never the real JetKVM.
 | `llm_base_url` | `https://openrouter.ai/api/v1` | Chat API base, without `/chat/completions`. |
 | `llm_model` | `meta/muse-ember-1.1` | Vision model supporting image data URLs and required native tool calls. |
 | `llm_api_key` | `""` | Optional bearer token; `LLM_API_KEY` overrides it. |
+| `openai_api_key` | `""` | GPT-Live key. `OPENAI_API_KEY` overrides it. |
 | `tavily_api_key` | `""` | Optional web research key. `TAVILY_API_KEY` overrides it. |
 | `llm_input_usd_per_million` | unset | Optional fallback price per million input tokens. |
 | `llm_output_usd_per_million` | unset | Optional fallback price per million output tokens. |
@@ -240,6 +321,11 @@ The device only chooses H.264 when the offer does not contain H.265, so the
 client registers only H.264 for video.
 
 The control channel can open several seconds before the first video frame.
+On each connection, including automatic reconnects, the viewer sends one
+relative pointer movement to wake a sleeping display. It moves one step to
+the right with all mouse buttons released. The passive `live_video` test
+skips this movement.
+
 The client requests a keyframe after one second without new video. After two
 seconds it marks the stream stalled, clears the frozen display and stops active
 AI input. The receiver requests a 4 MiB UDP buffer, reorders packets for up to

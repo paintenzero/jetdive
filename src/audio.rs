@@ -8,7 +8,7 @@ use nanoaudio_g722::G722Decoder;
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -18,10 +18,20 @@ use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 pub const G722: u8 = 9;
 pub const PCMU: u8 = 0;
 
-#[derive(Default)]
 pub struct Audio {
     pub muted: AtomicBool,
+    volume: AtomicU8,
     status: Mutex<Status>,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            muted: AtomicBool::new(false),
+            volume: AtomicU8::new(100),
+            status: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -36,6 +46,22 @@ enum Status {
 }
 
 impl Audio {
+    pub fn volume(&self) -> u8 {
+        self.volume.load(Ordering::Relaxed)
+    }
+
+    pub fn set_volume(&self, percent: u8) {
+        self.volume.store(percent.min(100), Ordering::Relaxed);
+    }
+
+    fn gain(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            f32::from(self.volume()) / 100.0
+        }
+    }
+
     pub fn configuration(&self, event: &serde_json::Value) {
         if event["id"] == "stream-audio" {
             tracing::debug!(
@@ -184,7 +210,7 @@ fn mulaw(byte: u8) -> i16 {
 
 // Keep about two packets in reserve for jitter, and drop old sound after a
 // scheduling stall instead of letting playback drift behind the video.
-struct Queue {
+pub(crate) struct Queue {
     samples: VecDeque<f32>,
     output_rate: u32,
     phase: u32,
@@ -193,7 +219,7 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(output_rate: u32) -> Self {
+    pub(crate) fn new(output_rate: u32) -> Self {
         Self {
             samples: VecDeque::with_capacity(output_rate as usize / 5),
             output_rate,
@@ -203,7 +229,7 @@ impl Queue {
         }
     }
 
-    fn push(&mut self, pcm: &[i16], rate: u32) {
+    pub(crate) fn push(&mut self, pcm: &[i16], rate: u32) {
         for &sample in pcm {
             let next = f32::from(sample) / 32768.0;
             while self.phase < self.output_rate {
@@ -220,11 +246,11 @@ impl Queue {
         }
     }
 
-    fn render<T: SizedSample + FromSample<f32>>(
+    pub(crate) fn render<T: SizedSample + FromSample<f32>>(
         &mut self,
         data: &mut [T],
         channels: usize,
-        muted: bool,
+        gain: f32,
     ) {
         if !self.primed && self.samples.len() < self.output_rate as usize / 25 {
             data.fill(T::EQUILIBRIUM);
@@ -236,22 +262,18 @@ impl Queue {
                 self.primed = false;
                 0.0
             });
-            frame.fill(if muted {
-                T::EQUILIBRIUM
-            } else {
-                T::from_sample(value)
-            });
+            frame.fill(T::from_sample(value * gain));
         }
     }
 }
 
-struct Output {
+pub(crate) struct Output {
     _stream: cpal::Stream,
-    queue: Arc<Mutex<Queue>>,
+    pub(crate) queue: Arc<Mutex<Queue>>,
 }
 
 impl Output {
-    fn open(audio: Arc<Audio>) -> Result<Self> {
+    pub(crate) fn open(audio: Arc<Audio>) -> Result<Self> {
         let device = cpal::default_host()
             .default_output_device()
             .context("No default speaker")?;
@@ -285,7 +307,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
         config,
         move |data: &mut [T], _| {
             if let Ok(mut queue) = queue.try_lock() {
-                queue.render(data, channels, audio.muted.load(Ordering::Relaxed));
+                queue.render(data, channels, audio.gain());
             } else {
                 data.fill(T::EQUILIBRIUM);
             }
@@ -344,10 +366,33 @@ mod tests {
             queue.push(&pcm, 16_000);
             assert_eq!(queue.samples.len(), rate as usize / 25);
             let mut stereo = vec![0.0_f32; queue.samples.len() * 2];
-            queue.render(&mut stereo, 2, false);
+            queue.render(&mut stereo, 2, 1.0);
             assert!(stereo.iter().any(|&v| v != 0.0));
             assert!(stereo.chunks_exact(2).all(|pair| pair[0] == pair[1]));
         }
+    }
+
+    #[test]
+    fn volume_scales_queued_audio_and_survives_mute_and_reconnect() {
+        let audio = Audio::default();
+        let mut queue = Queue::new(8_000);
+        queue.push(&[16384; 320], 8_000);
+        let mut stereo = [0.0_f32; 4];
+        queue.render(&mut stereo, 2, audio.gain());
+        assert_eq!(stereo[2..], [0.5; 2]);
+        audio.set_volume(25);
+        queue.render(&mut stereo, 2, audio.gain());
+        assert_eq!(stereo, [0.125; 4]);
+        audio.muted.store(true, Ordering::Relaxed);
+        queue.render(&mut stereo, 2, audio.gain());
+        assert_eq!(stereo, [0.0; 4]);
+        audio.reset();
+        audio.muted.store(false, Ordering::Relaxed);
+        assert_eq!(audio.gain(), 0.25);
+        audio.set_volume(0);
+        assert_eq!(audio.gain(), 0.0);
+        audio.set_volume(255);
+        assert_eq!(audio.gain(), 1.0);
     }
 
     #[test]
@@ -355,15 +400,15 @@ mod tests {
         let mut q = Queue::new(48_000);
         let mut data = [1.0_f32; 960];
         q.push(&[1000; 160], 8000);
-        q.render(&mut data, 1, false);
+        q.render(&mut data, 1, 1.0);
         assert!(data.iter().all(|&v| v == 0.0));
         q.push(&[1000; 160], 8000);
-        q.render(&mut data, 1, true);
+        q.render(&mut data, 1, 0.0);
         assert_eq!(q.samples.len(), 960);
         assert!(data.iter().all(|&v| v == 0.0));
-        q.render(&mut data, 1, false);
+        q.render(&mut data, 1, 1.0);
         assert!(data.iter().all(|&v| v > 0.0));
-        q.render(&mut data, 1, false);
+        q.render(&mut data, 1, 1.0);
         assert!(!q.primed);
         assert!(data.iter().all(|&v| v == 0.0));
         q.push(&[100; 8000], 8000);

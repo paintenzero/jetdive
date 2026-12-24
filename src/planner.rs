@@ -35,7 +35,7 @@ fn tool(name: &str, description: &str, field: &str, schema: Value) -> Value {
     json!({"type":"function","function":{"name":name,"description":description,"parameters":parameters}})
 }
 
-pub fn tools(web: &crate::tavily::Research<'_>) -> Vec<Value> {
+pub fn tools(web: &crate::tavily::Research<'_>, watch: bool, offline: bool) -> Vec<Value> {
     let string = json!({"type":"string"});
     let mut tools = vec![
         tool(
@@ -52,7 +52,7 @@ pub fn tools(web: &crate::tavily::Research<'_>) -> Vec<Value> {
         ),
         tool(
             "mouse",
-            "One simple gesture. Example: gesture=left_click, label=Play, target=button. Use scroll for the wheel.",
+            "Direct Dexter to perform one gesture. Example: gesture=left_click, label=Play, target=button. Use scroll for the wheel.",
             "target",
             json!({"type":"string","maxLength":72,"description":"Object kind or landmark. Aim for 1–4 words, maximum 8. Examples: button, red icon, open ground. No action, label repetition, purpose or conditions."})
         ),
@@ -62,12 +62,21 @@ pub fn tools(web: &crate::tavily::Research<'_>) -> Vec<Value> {
             "target",
             string.clone()
         ),
-        tool(
-            "wait",
-            "Wait for the screen to update.",
-            "ms",
-            json!({"type":"integer","minimum":100,"maximum":5000})
-        ),
+        if watch {
+            tool(
+                "wait_until",
+                "Ask GPT-Live to watch the current video and wake you when a specific change is visible. Verify on the next screenshot.",
+                "condition",
+                json!({"type":"string","minLength":1,"maxLength":200,"description":"One observable visual outcome, e.g. End Turn is yellow and enabled. No instructions, credentials or private details."})
+            )
+        } else {
+            tool(
+                "wait",
+                "Wait for the screen to update.",
+                "ms",
+                json!({"type":"integer","minimum":100,"maximum":5000})
+            )
+        },
         tool(
             "finish",
             "Report the verified result and optionally a learned workaround.",
@@ -81,6 +90,22 @@ pub fn tools(web: &crate::tavily::Research<'_>) -> Vec<Value> {
             string
         ),
     ];
+    if offline {
+        tools.retain(|t| t["function"]["name"] != "scroll");
+        let mouse = tools
+            .iter_mut()
+            .find(|t| t["function"]["name"] == "mouse")
+            .unwrap();
+        mouse["function"]["description"] = json!("Dexter is unreachable. Use only a clearly visible, safe target with an unambiguous active center. Explicitly set click_center for left_click or drag_centers for drag. Never guess or perform a destructive action.");
+        let params = &mut mouse["function"]["parameters"];
+        params["required"] = json!(["goal", "gesture", "target", "target_box"]);
+        let props = &mut params["properties"];
+        props["gesture"]["enum"] = json!(["left_click", "drag"]);
+        props["click_center"] = json!({"type":"boolean","description":"Set true for a direct left click at the center of target_box."});
+        for field in ["target_box", "destination_box"] {
+            props[field]["description"] = json!("Tight visible bounds [left,top,right,bottom] in thousandths. Width 10..180, height 10..200. Destination only for drag.");
+        }
+    }
     if web.can_search() {
         tools.push(tool(
             "web_search",
@@ -121,10 +146,10 @@ pub fn action(reply: &Value, offered: &[Value]) -> Result<Value> {
     ensure!(calls[0]["type"] == "function", "Unsupported tool type");
     let function = &calls[0]["function"];
     let name = function["name"].as_str().context("Missing tool name")?;
-    ensure!(
-        offered.iter().any(|tool| tool["function"]["name"] == name),
-        "Unknown or unavailable tool"
-    );
+    let tool = offered
+        .iter()
+        .find(|t| t["function"]["name"] == name)
+        .context("Unknown or unavailable tool")?;
     // OpenAI encodes arguments as a string. Some compatible servers return
     // the already-decoded object. Never inspect message.content or reasoning.
     let mut args = match &function["arguments"] {
@@ -137,6 +162,17 @@ pub fn action(reply: &Value, offered: &[Value]) -> Result<Value> {
         args.get("action").is_none(),
         "Unexpected action override in {name} arguments"
     );
+    if name == "mouse" {
+        let props = &tool["function"]["parameters"]["properties"];
+        if props.get("click_center").is_some() {
+            ensure!(
+                args["click_center"] == true || args["drag_centers"] == true,
+                "Dexter offline. Use the keyboard or explicitly request a safe center gesture."
+            );
+        } else {
+            ensure!(args["click_center"] != true, "Use Dexter for left clicks");
+        }
+    }
     args["action"] = json!(name);
     Ok(args)
 }
@@ -146,7 +182,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_a_single_native_call_can_execute() {
-        let offered = tools(&crate::tavily::Research::new(""));
+        let offered = tools(&crate::tavily::Research::new(""), false, false);
         let call = json!({"type":"function","function":{"name":"mouse","arguments":r#"{"goal":"Open","gesture":"left_click","target":"Play button"}"#}});
         let mut reply = json!({"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[call]}}]});
         assert_eq!(action(&reply, &offered).unwrap()["action"], "mouse");

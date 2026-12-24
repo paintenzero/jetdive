@@ -247,7 +247,7 @@ mod tests {
     }
 
     fn offers(web: &Research<'_>, name: &str) -> bool {
-        crate::planner::tools(web)
+        crate::planner::tools(web, false, false)
             .iter()
             .any(|t| t["function"]["name"] == name)
     }

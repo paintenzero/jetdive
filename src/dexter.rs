@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -58,27 +61,69 @@ pub(crate) struct Output {
     position: Position,
     buttons: u8,
     stopped: bool,
+    cancelled: Arc<AtomicBool>,
+    pub live: Option<crate::live::Bridge>,
 }
 impl Output {
+    fn new(tx: mpsc::UnboundedSender<InputEvent>, position: Position) -> Self {
+        Self {
+            tx,
+            position,
+            buttons: 0,
+            key_down: false,
+            stopped: false,
+            cancelled: Default::default(),
+            live: None,
+        }
+    }
+    fn send(&self, report: InputEvent) -> Result<()> {
+        ensure!(
+            !self.stopped && !self.cancelled.load(Ordering::Acquire),
+            "Interrupted"
+        );
+        self.queue(report)
+    }
+    fn queue(&self, report: InputEvent) -> Result<()> {
+        self.tx.send(InputEvent::Agent {
+            cancelled: self.cancelled.clone(),
+            report: Box::new(report),
+        })?;
+        Ok(())
+    }
+    fn interrupt(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if self.key_down {
+            let _ = self.queue(InputEvent::Keyboard {
+                modifier: 0,
+                keys: vec![],
+            });
+            self.key_down = false;
+        }
+        self.release_mouse();
+    }
+    pub fn resume(&mut self) -> Result<()> {
+        ensure!(!self.stopped, "Stopped");
+        self.cancelled = Default::default();
+        Ok(())
+    }
     pub fn key(&mut self, modifier: u8, code: u8) -> Result<()> {
         ensure!(!self.stopped, "Stopped");
         let keys = if code == 0 { Vec::new() } else { vec![code] };
-        self.tx.send(InputEvent::Keyboard { modifier, keys })?;
+        self.send(InputEvent::Keyboard { modifier, keys })?;
         self.key_down = modifier != 0 || code != 0;
         Ok(())
     }
     fn stop(&mut self) -> Position {
-        if self.key_down {
-            let _ = self.key(0, 0);
+        if !self.stopped {
+            self.interrupt();
+            self.stopped = true;
         }
-        self.stopped = true;
-        self.release_mouse();
         self.position
     }
     pub fn release_mouse(&mut self) {
         if self.buttons != 0 {
             let (x, y) = self.position;
-            let _ = self.tx.send(InputEvent::AbsMouse { x, y, buttons: 0 });
+            let _ = self.queue(InputEvent::AbsMouse { x, y, buttons: 0 });
             self.buttons = 0;
         }
     }
@@ -89,12 +134,13 @@ pub struct Job {
     pub logs: mpsc::UnboundedReceiver<crate::history::Entry>,
     pub lesson: oneshot::Receiver<String>,
     pub usage: mpsc::UnboundedReceiver<crate::usage::Call>,
+    updates: mpsc::UnboundedSender<String>,
     cancel: Option<oneshot::Sender<()>>,
     output: Arc<Mutex<Output>>,
 }
 impl Job {
     pub fn start(
-        task: crate::agent::Task,
+        mut task: crate::agent::Task,
         shared: Arc<Shared>,
         tx: mpsc::UnboundedSender<InputEvent>,
         position: Position,
@@ -103,15 +149,12 @@ impl Job {
         let started = Instant::now();
         let (cancel, cancelled) = oneshot::channel();
         let (save, lesson) = oneshot::channel();
+        let (updates, mut inbox) = mpsc::unbounded_channel();
         let (log_tx, logs) = mpsc::unbounded_channel();
         let (meter, usage) = mpsc::unbounded_channel();
-        let output = Arc::new(Mutex::new(Output {
-            tx,
-            position,
-            key_down: false,
-            buttons: 0,
-            stopped: false,
-        }));
+        let mut output = Output::new(tx, position);
+        output.live = task.live.take();
+        let output = Arc::new(Mutex::new(output));
         let sink = output.clone();
         std::thread::Builder::new()
             .name("agent".into())
@@ -129,11 +172,23 @@ impl Job {
                             tokio::select! {
                                 biased;
                                 _ = cancelled => Ok("Stopped".to_owned()),
-                                answer = task.run(&shared, &sink, &log, save, meter) => answer,
+                                answer = task.run(&shared, &sink, &log, save, meter, &mut inbox) => answer,
                             }
                         })
                     });
-                sink.lock().unwrap().stop();
+                let mut out = sink.lock().unwrap();
+                inbox.close();
+                if !out.stopped {
+                    if out.key_down {
+                        let _ = out.key(0, 0);
+                    }
+                    out.release_mouse();
+                    out.stopped = true;
+                    if let Some(live) = out.live.as_ref() {
+                        live.reply(result.as_deref().unwrap_or("The planner failed. See the app for details."));
+                    }
+                }
+                drop(out);
                 let status = result.unwrap_or_else(|e| format!("Error: {e:#}"));
                 log(format!(
                     "{status} · {:.2} s total",
@@ -146,12 +201,32 @@ impl Job {
             usage,
             lesson,
             output,
+            updates,
             cancel: Some(cancel),
         })
     }
+    pub fn attach(&self, live: crate::live::Bridge) {
+        self.output.lock().unwrap().live = Some(live);
+    }
+
+    pub fn update(&self, live: Option<crate::live::Bridge>, prompt: String) -> Result<()> {
+        // Close the input gate synchronously, including queued reports. The
+        // worker opens a new gate only after dropping the previous future.
+        let mut out = self.output.lock().unwrap();
+        ensure!(
+            !out.stopped && !self.updates.is_closed(),
+            "Planner finished"
+        );
+        out.interrupt();
+        out.live = live;
+        self.updates.send(prompt)?;
+        Ok(())
+    }
+
     pub fn stop(&mut self) -> Position {
+        let position = self.output.lock().unwrap().stop();
         self.cancel.take();
-        self.output.lock().unwrap().stop()
+        position
     }
 }
 impl Drop for Job {
@@ -466,7 +541,7 @@ impl Mouse {
         }
         self.gesture.check(out.buttons, buttons, y)?;
         if transition || moved {
-            out.tx.send(InputEvent::AbsMouse { x, y, buttons })?;
+            out.send(InputEvent::AbsMouse { x, y, buttons })?;
         }
         if transition
             || ticks != 0
@@ -492,7 +567,7 @@ impl Mouse {
         out.position = (x, y);
         out.buttons = buttons;
         if ticks != 0 {
-            out.tx.send(InputEvent::Wheel { x: 0, y: ticks })?;
+            out.send(InputEvent::Wheel { x: 0, y: ticks })?;
             self.scrolled = true;
             action += &format!(" · wheel {ticks:+}");
         }
@@ -559,7 +634,7 @@ async fn send_positioned(
             out.buttons == u8::from(gesture.last_press.is_some()),
             "Pointer state changed during gesture"
         );
-        out.tx.send(InputEvent::AbsMouse { x, y, buttons })?;
+        out.send(InputEvent::AbsMouse { x, y, buttons })?;
         gesture.record(out.buttons, buttons, (x, y));
         if out.buttons != buttons {
             log(format!(
@@ -625,7 +700,7 @@ async fn send_wheel(
         let (x, y) = out.position;
         // Reassert the absolute position even when the previous HID position
         // was only an estimate or a duplicate suppressed by the jitter filter.
-        out.tx.send(InputEvent::AbsMouse { x, y, buttons: 0 })?;
+        out.send(InputEvent::AbsMouse { x, y, buttons: 0 })?;
         (x, y)
     };
     for i in 0..ticks.unsigned_abs() {
@@ -640,7 +715,7 @@ async fn send_wheel(
             !out.stopped && out.buttons == 0 && out.position == (x, y),
             "Scroll cancelled"
         );
-        out.tx.send(InputEvent::Wheel {
+        out.send(InputEvent::Wheel {
             x: 0,
             y: ticks.signum(),
         })?;
@@ -663,8 +738,22 @@ pub struct Outcome {
 #[derive(Default)]
 pub struct Pointer {
     connection: Option<(Socket, Value, (usize, usize))>,
+    unavailable: bool,
 }
 impl Pointer {
+    pub fn unavailable(&self) -> bool {
+        self.unavailable
+    }
+
+    fn connection_failed(&mut self, error: &anyhow::Error) {
+        // Authentication, protocol and prediction errors never enable direct clicks.
+        self.unavailable = error.is::<tokio::time::error::Elapsed>()
+            || matches!(
+                error.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+                Some(tokio_tungstenite::tungstenite::Error::Io(_))
+            );
+    }
+
     pub async fn run(
         &mut self,
         server: &Server,
@@ -674,6 +763,25 @@ impl Pointer {
         log: &impl Fn(String),
     ) -> Result<Outcome> {
         if let Request::Gesture(command) = &request {
+            if command.click_center {
+                ensure!(
+                    self.unavailable,
+                    "Center click unavailable while Dexter is enabled"
+                );
+                command.validate()?;
+                let point = command.click_point()?;
+                let frame = latest(shared)?;
+                Gesture::new(&command.instruction()).check(0, 1, point.1)?;
+                return send_positioned(
+                    point,
+                    None,
+                    (frame.width, frame.height),
+                    shared,
+                    sink,
+                    log,
+                )
+                .await;
+            }
             if command.drag_centers {
                 command.validate()?;
                 let [from, to] = command.centers()?;
@@ -776,7 +884,10 @@ impl Pointer {
         {
             (ws, cfg)
         } else {
-            let mut ws = server.connect().await?;
+            let mut ws = server
+                .connect()
+                .await
+                .inspect_err(|error| self.connection_failed(error))?;
             send(&mut ws, &json!({"type":"config", "protocol_version":VERSION,"platform":std::env::consts::OS,"package_version":env!("CARGO_PKG_VERSION"),"features":[]})).await?;
             let cfg = expect(&mut ws, "server_config").await?;
             let rect = json!({"x":0,"y":0,"w":size.0,"h":size.1});
@@ -980,7 +1091,45 @@ impl Pointer {
 mod tests {
     use super::*;
 
-    fn drag_fixture() -> (Shared, Mutex<Output>, mpsc::UnboundedReceiver<InputEvent>) {
+    // Exercise the same stale-input filter as the WebRTC sender.
+    struct Reports {
+        rx: mpsc::UnboundedReceiver<InputEvent>,
+        filter: crate::jetkvm::InputFilter,
+    }
+    fn reports() -> (mpsc::UnboundedSender<InputEvent>, Reports) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            tx,
+            Reports {
+                rx,
+                filter: Default::default(),
+            },
+        )
+    }
+    impl Reports {
+        fn try_recv(&mut self) -> Result<InputEvent, mpsc::error::TryRecvError> {
+            loop {
+                if let Some(event) = self.filter.dispatch(self.rx.try_recv()?) {
+                    return Ok(event);
+                }
+            }
+        }
+        async fn recv(&mut self) -> Option<InputEvent> {
+            loop {
+                if let Some(event) = self.filter.dispatch(self.rx.recv().await?) {
+                    return Some(event);
+                }
+            }
+        }
+        fn is_empty(&self) -> bool {
+            self.rx.is_empty()
+        }
+        fn len(&self) -> usize {
+            self.rx.len()
+        }
+    }
+
+    fn drag_fixture() -> (Shared, Mutex<Output>, Reports) {
         let shared = Shared::new();
         shared.connected.store(true, Ordering::Relaxed);
         *shared.frame.lock().unwrap() = Some(Arc::new(VideoFrame {
@@ -989,18 +1138,8 @@ mod tests {
             rgba: vec![0; 96 * 54 * 4],
             decoded_at: Instant::now(),
         }));
-        let (tx, rx) = mpsc::unbounded_channel();
-        (
-            shared,
-            Mutex::new(Output {
-                key_down: false,
-                tx,
-                position: (1, 1),
-                buttons: 0,
-                stopped: false,
-            }),
-            rx,
-        )
+        let (tx, rx) = reports();
+        (shared, Mutex::new(Output::new(tx, (1, 1))), rx)
     }
 
     #[test]
@@ -1014,6 +1153,60 @@ mod tests {
         };
         // Previously a 7 px displacement within the hand was reported as a drop.
         assert!(drag_path(point(1000., 1017.), point(994., 1021.), (1920, 1080)).is_err());
+    }
+
+    #[tokio::test]
+    async fn unreachable_dexter_requires_a_new_explicit_click() -> Result<()> {
+        let (shared, sink, mut reports) = drag_fixture();
+        let server = Server {
+            url: String::new(),
+            key: String::new(),
+        };
+        let mut pointer = Pointer::default();
+        let decode = |offline, args: Value| -> Result<Command> {
+            let tools = crate::planner::tools(&crate::tavily::Research::new(""), false, offline);
+            let call = json!({"type":"function","function":{"name":"mouse","arguments":args}});
+            let reply = json!({"choices":[{"message":{"tool_calls":[call]}}]});
+            let mut action = crate::planner::action(&reply, &tools)?;
+            let fields = action.as_object_mut().unwrap();
+            fields.remove("action");
+            fields.remove("goal");
+            let command: Command = serde_json::from_value(action)?;
+            command.validate()?;
+            Ok(command)
+        };
+        let mut args = json!({"gesture":"left_click", "target":"new tab button","goal":"Open a fresh browser tab"});
+        decode(false, args.clone())?;
+        pointer.connection_failed(&anyhow::anyhow!("Invalid server response"));
+        assert!(!pointer.unavailable());
+        let timeout = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        pointer.connection_failed(&anyhow::Error::new(timeout).context("Dexter connect timeout"));
+        assert!(pointer.unavailable());
+        assert!(reports.try_recv().is_err());
+        assert!(decode(true, args.clone()).is_err());
+        args["click_center"] = json!(true);
+        assert!(decode(true, args.clone()).is_err());
+        args["target_box"] = json!([10, 10, 900, 600]);
+        assert!(decode(true, args.clone()).is_err());
+        args["target_box"] = json!([220, 10, 280, 50]);
+        args["region"] = json!("right");
+        assert!(decode(true, args.clone()).is_err());
+        args["region"] = json!("upper_left");
+        assert!(decode(false, args.clone()).is_err());
+        let next = decode(true, args)?;
+        pointer
+            .run(&server, Request::Gesture(&next), &shared, &sink, &|_| {})
+            .await?;
+        for expected in [0, 1, 0] {
+            assert!(
+                matches!(reports.try_recv(), Ok(InputEvent::AbsMouse { x: 8192, y: 983, buttons }) if buttons == expected)
+            );
+        }
+        assert!(reports.try_recv().is_err());
+        assert!(!Pointer::default().unavailable());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1074,20 +1267,14 @@ mod tests {
 
     #[test]
     fn cancellation_releases_keyboard_and_blocks_late_input() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut out = Output {
-            tx,
-            position: (1, 1),
-            buttons: 0,
-            key_down: false,
-            stopped: false,
-        };
+        let (tx, mut rx) = reports();
+        let mut out = Output::new(tx, (1, 1));
         out.key(1, 22).unwrap();
-        out.stop();
-        assert!(out.key(0, 40).is_err());
         assert!(
             matches!(rx.try_recv(), Ok(InputEvent::Keyboard { modifier:1, keys }) if keys==[22])
         );
+        out.stop();
+        assert!(out.key(0, 40).is_err());
         assert!(
             matches!(rx.try_recv(), Ok(InputEvent::Keyboard { modifier:0, keys }) if keys.is_empty())
         );
@@ -1096,14 +1283,8 @@ mod tests {
 
     #[test]
     fn rejects_center_press_for_upper_right_and_respects_button() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut out = Output {
-            tx,
-            position: (16384, 16384),
-            key_down: false,
-            buttons: 0,
-            stopped: false,
-        };
+        let (tx, mut rx) = reports();
+        let mut out = Output::new(tx, (16384, 16384));
         let play = Play {
             button_threshold: 0.5,
             cursor_deadzone: 0.,
@@ -1139,14 +1320,8 @@ mod tests {
 
     #[test]
     fn pinned_icon_taskbar_misses_are_not_sent() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut out = Output {
-            tx,
-            position: (16384, 16384),
-            key_down: false,
-            buttons: 0,
-            stopped: false,
-        };
+        let (tx, mut rx) = reports();
+        let mut out = Output::new(tx, (16384, 16384));
         let play = Play {
             button_threshold: 0.5,
             cursor_deadzone: 0.,
@@ -1217,14 +1392,8 @@ mod tests {
 
     #[test]
     fn stalled_tile_trace_stops_without_a_click() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut out = Output {
-            tx,
-            position: (9136, 2330),
-            key_down: false,
-            buttons: 0,
-            stopped: false,
-        };
+        let (tx, mut rx) = reports();
+        let mut out = Output::new(tx, (9136, 2330));
         let play = Play {
             button_threshold: 0.5,
             cursor_deadzone: 0.,
@@ -1262,14 +1431,8 @@ mod tests {
 
     #[test]
     fn suppress_jitter_but_preserve_click_drag_and_scroll() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut out = Output {
-            tx,
-            position: (16384, 16384),
-            key_down: false,
-            buttons: 0,
-            stopped: false,
-        };
+        let (tx, mut rx) = reports();
+        let mut out = Output::new(tx, (16384, 16384));
         let play = Play {
             button_threshold: 0.5,
             cursor_deadzone: 0.,
@@ -1309,15 +1472,53 @@ mod tests {
     }
 
     #[test]
+    fn replacement_discards_backlog_but_releases_at_last_transmitted_position() {
+        let (tx, mut rx) = reports();
+        let mut out = Output::new(tx, (10, 20));
+        out.buttons = 1;
+        out.send(InputEvent::AbsMouse {
+            x: 10,
+            y: 20,
+            buttons: 1,
+        })
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::AbsMouse { buttons: 1, .. })
+        ));
+        out.position = (900, 800);
+        out.send(InputEvent::AbsMouse {
+            x: 900,
+            y: 800,
+            buttons: 1,
+        })
+        .unwrap();
+        out.release_mouse();
+        out.send(InputEvent::Wheel { x: 0, y: 1 }).unwrap();
+        out.key(1, 22).unwrap();
+        out.interrupt();
+        assert!(out.key(0, 4).is_err());
+        out.resume().unwrap();
+        out.key(0, 5).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::AbsMouse {
+                x: 10,
+                y: 20,
+                buttons: 0
+            })
+        ));
+        assert!(
+            matches!(rx.try_recv(),Ok(InputEvent::Keyboard {modifier:0,keys}) if keys.is_empty())
+        );
+        assert!(matches!(rx.try_recv(),Ok(InputEvent::Keyboard {modifier:0,keys}) if keys==[5]));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn click_scroll_and_cancel() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut out = Output {
-            tx,
-            position: (1, 1),
-            key_down: false,
-            buttons: 0,
-            stopped: false,
-        };
+        let (tx, mut rx) = reports();
+        let mut out = Output::new(tx, (1, 1));
         let play = Play {
             button_threshold: 0.5,
             cursor_deadzone: 0.,
@@ -1332,8 +1533,6 @@ mod tests {
         ] {
             mouse.apply(row, &play, &mut out).unwrap();
         }
-        out.stop();
-        assert!(mouse.apply([1.; 5], &play, &mut out).is_err());
         for buttons in [1, 0] {
             assert!(
                 matches!(rx.try_recv(),Ok(InputEvent::AbsMouse{x:16384,y:1,buttons:b}) if b==buttons)
@@ -1343,11 +1542,24 @@ mod tests {
             rx.try_recv(),
             Ok(InputEvent::Wheel { x: 0, y: 1 })
         ));
-        for buttons in [2, 0] {
-            assert!(
-                matches!(rx.try_recv(),Ok(InputEvent::AbsMouse{x:32767,y:32767,buttons:b}) if b==buttons)
-            );
-        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::AbsMouse {
+                x: 32767,
+                y: 32767,
+                buttons: 2
+            })
+        ));
+        out.stop();
+        assert!(mouse.apply([1.; 5], &play, &mut out).is_err());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::AbsMouse {
+                x: 32767,
+                y: 32767,
+                buttons: 0
+            })
+        ));
         assert!(rx.is_empty());
     }
 
@@ -1391,19 +1603,14 @@ mod tests {
             }))
         };
         refresh();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let sink = Mutex::new(Output {
-            tx,
-            position: (16384, 16384),
-            key_down: false,
-            buttons: 0,
-            stopped: false,
-        });
+        let (tx, mut rx) = reports();
+        let sink = Mutex::new(Output::new(tx, (16384, 16384)));
         let mut pointer = Pointer::default();
         let server = Server::from(&config);
         let command = if drag {
             Command {
                 drag_centers: false,
+                click_center: false,
                 gesture: Kind::Drag,
                 target: "orange button".into(),
                 region: Some(Region::Bottom),
@@ -1416,6 +1623,7 @@ mod tests {
         } else {
             Command {
                 drag_centers: false,
+                click_center: false,
                 target_box: None,
                 destination_box: None,
                 animated: false,

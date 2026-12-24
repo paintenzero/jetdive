@@ -1,6 +1,6 @@
 //! Local journal. Sessions and reusable tips are scoped to one JetKVM URL.
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::VecDeque, env, fs::DirBuilder, os::unix::fs::DirBuilderExt, path::PathBuf};
 use time::{OffsetDateTime, UtcOffset};
 
@@ -38,6 +38,7 @@ impl History {
     pub(crate) fn init(db: Connection, target: &str) -> Result<Self> {
         db.execute_batch("PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
+            CREATE TABLE IF NOT EXISTS playback(target TEXT PRIMARY KEY,volume INTEGER NOT NULL CHECK(volume BETWEEN 0 AND 100));
             CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY,target TEXT NOT NULL,used INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,session INTEGER NOT NULL,ms INTEGER NOT NULL,line TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS by_session ON events(session,id);
@@ -53,6 +54,25 @@ impl History {
             None => h.select(0)?,
         }
         Ok(h)
+    }
+
+    pub fn volume(&self) -> Result<Option<u8>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT volume FROM playback WHERE target=?",
+                [&self.target],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn save_volume(&self, percent: u8) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO playback(target,volume) VALUES (?,?) ON CONFLICT(target) DO UPDATE SET volume=excluded.volume",
+            params![self.target, percent],
+        )?;
+        Ok(())
     }
 
     pub fn sessions(&self) -> Result<Items> {
@@ -115,7 +135,7 @@ impl History {
         let mut q = self.db.prepare(
             "WITH tasks AS (
                 SELECT id,line FROM events WHERE session=?1 AND
-                (line LIKE 'You: %' OR line LIKE 'Done: %' OR line LIKE 'Blocked: %'
+                (line LIKE 'You: %' OR line LIKE 'Follow-up: %' OR line LIKE 'Done: %' OR line LIKE 'Blocked: %'
                  OR line LIKE 'Stopped%' OR line LIKE 'Error: %') ORDER BY id DESC LIMIT 24
             ), steps AS (
                 SELECT id,line FROM events WHERE session=?1 AND line LIKE 'Step %'
@@ -305,6 +325,21 @@ mod tests {
         journal.reload();
         assert_eq!(journal.events[0], expected);
         assert_eq!(journal.history.recent()?[0].0, timestamp);
+        Ok(())
+    }
+
+    #[test]
+    fn volume_persists_per_device_across_sessions() -> Result<()> {
+        let mut first = History::init(Connection::open_in_memory()?, "first")?;
+        assert_eq!(first.volume()?, None);
+        first.save_volume(30)?;
+        first.select(0)?;
+        assert_eq!(first.volume()?, Some(30));
+        first.save_volume(0)?;
+        let second = History::init(first.db, "second")?;
+        assert_eq!(second.volume()?, None);
+        second.save_volume(100)?;
+        assert_eq!(History::init(second.db, "first")?.volume()?, Some(0));
         Ok(())
     }
 

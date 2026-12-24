@@ -1,6 +1,6 @@
 [package]
 name = "jetkvm-remote"
-version = "0.3.16"
+version = "0.3.23"
 edition = "2021"
 description = "Basic JetKVM remote control client: WebRTC video, keyboard and mouse"
 
@@ -13,6 +13,8 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "wayl
 futures-util = "0.3"
 nanoaudio-g722 = "0.1.1"
 openh264 = "0.9"
+opus = "0.4"
+rand = "0.10"
 jpeg-encoder = "0.7"
 rmp-serde = "1"
 rusqlite = "0.37"

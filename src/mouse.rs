@@ -68,7 +68,7 @@ impl Focus {
         let [l, t, r, b] = self.0;
         ensure!(
             r - l <= 180 && b - t <= 200,
-            "Use tight boxes around individual objects for a center drag"
+            "Use tight boxes around individual objects (maximum 180 wide and 200 high)"
         );
         let mid = |a: u16, b: u16| (((a + b) as u32 * 32767 + 1000) / 2000) as u16;
         Ok((mid(l, r), mid(t, b)))
@@ -121,6 +121,8 @@ pub struct Command {
     #[serde(default)]
     pub drag_centers: bool,
     #[serde(default)]
+    pub click_center: bool,
+    #[serde(default)]
     pub animated: bool,
 }
 
@@ -168,6 +170,18 @@ fn visible_target(text: &str) -> Result<()> {
 }
 
 impl Command {
+    pub fn click_point(&self) -> Result<(u16, u16)> {
+        let (Kind::LeftClick, Some(area)) = (self.gesture, self.target_box) else {
+            anyhow::bail!("Center click needs a left click with one visible box")
+        };
+        let point = area.center()?;
+        ensure!(
+            self.region.is_none_or(|r| r.contains(point.0, point.1)),
+            "Target box outside requested region"
+        );
+        Ok(point)
+    }
+
     pub fn centers(&self) -> Result<[(u16, u16); 2]> {
         let (Kind::Drag, Some(start), Some(end)) =
             (self.gesture, self.target_box, self.destination_box)
@@ -204,6 +218,7 @@ impl Command {
             target_box: source.destination_box.take(),
             destination_box: None,
             drag_centers: false,
+            click_center: false,
             animated: false,
         };
         Ok([source, drop])
@@ -221,6 +236,9 @@ impl Command {
         visible_target(&self.target)?;
         if self.drag_centers {
             self.centers()?;
+        }
+        if self.click_center {
+            self.click_point()?;
         }
         if let Some(area) = self.target_box {
             ensure!(

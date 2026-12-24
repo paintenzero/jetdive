@@ -5,6 +5,7 @@ use crate::{
     dexter,
     history::{History, Journal},
     keymap,
+    live::{Live, Notice},
 };
 use eframe::egui::{
     self, Color32, ColorImage, Event, MouseWheelUnit, PointerButton, Pos2, Rect, TextureHandle,
@@ -36,6 +37,7 @@ pub struct RemoteApp {
     config: Config,
     ai: bool,
     web: bool,
+    live: Option<Live>,
     prompt: String,
     job: Option<dexter::Job>,
     journal: Journal,
@@ -67,6 +69,7 @@ impl RemoteApp {
             web: !config.tavily_api_key.trim().is_empty(),
             config,
             ai: false,
+            live: None,
             prompt: String::new(),
             job: None,
             journal: Journal::new(history),
@@ -142,6 +145,213 @@ impl RemoteApp {
         self.scroll_acc = 0.;
     }
 
+    fn status_question(prompt: &str) -> bool {
+        let lower = prompt
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "what are you doing"
+                | "are you doing anything"
+                | "are you still working"
+                | "are you working"
+                | "what's the status"
+                | "what is the status"
+                | "i don't see you do anything"
+                | "i don't see you doing anything"
+        )
+    }
+
+    fn start_task(
+        &mut self,
+        ctx: &egui::Context,
+        prompt: String,
+        delegation: Option<String>,
+    ) -> bool {
+        let mut bridge = self
+            .live
+            .as_ref()
+            .filter(|l| l.ready)
+            .map(|l| l.bridge.clone());
+        if let Some(b) = &mut bridge {
+            b.delegation = delegation;
+        }
+        if crate::live::stop_request(&prompt) {
+            let status = if self.job.is_some() {
+                self.stop_job("Stopped");
+                "Stopped."
+            } else {
+                self.note("No task is running.");
+                "No task is running."
+            };
+            if let Some(b) = bridge {
+                b.reply(status);
+            }
+            return true;
+        }
+        if Self::status_question(&prompt) {
+            let status = match &self.job {
+                Some(job) => format!(
+                    "The planner has been running for {} seconds.",
+                    job.started.elapsed().as_secs()
+                ),
+                None => "The planner is idle. No task is running.".to_owned(),
+            };
+            if let Some(b) = bridge {
+                b.reply(&status);
+            }
+            self.note(status);
+            return false;
+        }
+        if let Some(job) = &self.job {
+            if job.update(bridge.clone(), prompt.clone()).is_ok() {
+                self.note("Interrupted the previous action. Replanning.");
+                return true;
+            }
+            // The previous command finished between draining its logs and
+            // accepting this request. Start the new task normally.
+            self.stop_job("");
+        }
+        let task = agent::Task::new(
+            &self.config,
+            self.web,
+            prompt.clone(),
+            &self.journal.history,
+        );
+        self.note(format!("You: {prompt}"));
+        match task.and_then(|mut task| {
+            task.live = bridge.clone();
+            dexter::Job::start(
+                task,
+                self.shared.clone(),
+                self.input_tx.clone(),
+                self.position,
+                ctx.clone(),
+            )
+        }) {
+            Ok(job) => {
+                self.job = Some(job);
+                true
+            }
+            Err(e) => {
+                self.note(format!("Error: {e}"));
+                if let Some(b) = bridge {
+                    b.reply("Could not start the task. See the app for details.");
+                }
+                false
+            }
+        }
+    }
+
+    fn live_controls(&mut self, ui: &mut egui::Ui, connected: bool) {
+        let configured = !self.config.openai_api_key.trim().is_empty();
+        let started = self.live.is_some();
+        let ready = self.live.as_ref().is_some_and(|l| l.ready);
+        let shortcut = egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::M,
+        );
+        let key = ui.input_mut(|i| {
+            let fresh = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: egui::Key::M,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            });
+            i.consume_shortcut(&shortcut) && fresh
+        });
+        let mut toggle = key;
+        ui.horizontal_wrapped(|ui| {
+            let button = if started { "End Live" } else { "Start Live" };
+            toggle |= ui
+                .add_enabled(started || (configured && connected), egui::Button::new(button))
+                .on_hover_text(if started {
+                    "Disconnect GPT-Live and release the microphone. Use Stop to cancel the planner."
+                } else {
+                    "Enable microphone commands and spoken replies. JetKVM video is shared with GPT-Live only during visual waits."
+                })
+                .clicked();
+            ui.weak(ui.ctx().format_shortcut(&shortcut));
+            if ready {
+                ui.label(if self.job.is_some() { "Listening · Planner running" } else { "Listening · Planner idle" });
+                if self.live.as_ref().is_some_and(|l| l.sharing) {
+                    ui.colored_label(Color32::LIGHT_BLUE, "Sharing JetKVM video");
+                }
+            } else if started {
+                ui.spinner();
+                ui.label("Connecting…");
+            } else if configured {
+                ui.weak("Mic + spoken replies · video during waits");
+            }
+            ui.weak(if configured {
+                "OpenAI · billed while connected"
+            } else {
+                "Set OPENAI_API_KEY or openai_api_key to enable"
+            });
+        });
+        if toggle && started {
+            self.live = None;
+            self.note("GPT-Live ended");
+            return;
+        }
+        if !configured || !connected {
+            return;
+        }
+        if toggle {
+            match Live::start(&self.config.openai_api_key, self.shared.clone()) {
+                Ok(live) => self.live = Some(live),
+                Err(e) => self.note(format!("GPT-Live: {e}")),
+            }
+        }
+        while let Some(live) = &mut self.live {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            match live.notices.try_recv() {
+                Ok(Notice::Video(sharing)) => live.sharing = sharing,
+                Ok(Notice::Ready) => {
+                    live.ready = true;
+                    if let Some(job) = &self.job {
+                        job.attach(live.bridge.clone());
+                    }
+                    self.note("GPT-Live connected");
+                }
+                Ok(Notice::Command { id, prompt }) => {
+                    if live.ready && self.frame_size.is_some() {
+                        self.start_task(ui.ctx(), prompt, Some(id));
+                    } else {
+                        let mut bridge = live.bridge.clone();
+                        bridge.delegation = Some(id);
+                        bridge.reply("No task started. Check the JetKVM video connection.");
+                        self.note("GPT-Live: Request skipped. Check the video connection.");
+                    }
+                }
+                Ok(Notice::Missed(reason)) => self.note(format!("GPT-Live: {reason}")),
+                Ok(Notice::Stop { id }) => {
+                    let mut bridge = live.bridge.clone();
+                    bridge.delegation = id;
+                    if self.job.is_some() {
+                        self.stop_job("Stopped by voice");
+                        bridge.reply("Stopped.");
+                    } else if bridge.delegation.is_some() {
+                        bridge.reply("No task is running.");
+                    }
+                }
+                Ok(Notice::Error(error)) => {
+                    self.note(error);
+                    self.live = None;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.live = None;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            }
+        }
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui, connected: bool) {
         if let Some(job) = &mut self.job {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -157,6 +367,9 @@ impl RemoteApp {
             .resizable(false)
             .show(ui, |ui| {
                 ui.add_space(4.);
+                if self.ai && !switch {
+                    self.live_controls(ui, connected);
+                }
                 ui.horizontal(|ui| {
                     switch |= ui
                         .button(if self.ai {
@@ -176,58 +389,39 @@ impl RemoteApp {
                                 "Set tavily_api_key in config.toml or TAVILY_API_KEY and restart to enable web research."
                             });
                     }
-                    let width = (ui.available_width() - 68.).max(40.);
+                    let width = (ui.available_width() - if running { 114. } else { 68. }).max(40.);
                     let edit = ui.add_enabled(
-                        self.ai && !running,
+                        self.ai,
                         egui::TextEdit::singleline(&mut self.prompt)
                             .desired_width(width)
-                            .hint_text(if self.ai {
+                            .hint_text(if running {
+                                "Interrupt with a new command…"
+                            } else if self.ai {
                                 "Describe a task for the autonomous agent…"
                             } else {
                                 "Switch to AI to send a task"
                             }),
                     );
-                    if running {
-                        if ui.button("Stop").clicked() {
-                            self.stop_job("Stopped");
+                    let ready = self.ai && (running || self.live.as_ref().is_none_or(|l| l.ready))
+                        && connected && self.frame_size.is_some() && !self.prompt.trim().is_empty();
+                    let submit = ui.add_enabled(ready, egui::Button::new(if running { "Send" } else { "Run" })).clicked()
+                        || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if running && ui.button("Stop").clicked() {
+                        self.stop_job("Stopped");
+                        if let Some(live) = &self.live {
+                            live.bridge.reply("Stopped.");
                         }
-                    } else {
-                        let ready = self.ai
-                            && connected
-                            && self.frame_size.is_some()
-                            && !self.prompt.trim().is_empty();
-                        let submit = ui.add_enabled(ready, egui::Button::new("Run")).clicked()
-                            || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                        if ready && submit && !switch {
-                            let prompt = self.prompt.trim().to_owned();
-                            let task = agent::Task::new(
-                                &self.config,
-                                self.web,
-                                prompt.clone(),
-                                &self.journal.history,
-                            );
-                            self.note(format!("You: {prompt}"));
-                            match task.and_then(|task| {
-                                dexter::Job::start(
-                                    task,
-                                    self.shared.clone(),
-                                    self.input_tx.clone(),
-                                    self.position,
-                                    ui.ctx().clone(),
-                                )
-                            }) {
-                                Ok(job) => {
-                                    self.job = Some(job);
-                                    self.prompt.clear();
-                                }
-                                Err(e) => self.note(format!("Error: {e}")),
-                            }
+                    } else if ready && submit && !switch {
+                        let prompt = self.prompt.trim().to_owned();
+                        if self.start_task(ui.ctx(), prompt, None) {
+                            self.prompt.clear();
                         }
                     }
                 });
                 ui.add_space(4.);
             });
         if switch {
+            self.live = None;
             self.stop_job("Stopped");
             self.release_manual();
             self.ai = !self.ai;
@@ -284,6 +478,30 @@ impl RemoteApp {
             });
     }
 
+    fn volume_slider(&self, ui: &mut egui::Ui, sound: bool) -> egui::Response {
+        let audio = &self.shared.audio;
+        let mut volume = audio.volume();
+        let slider = ui
+            .add_enabled(
+                sound,
+                egui::Slider::new(&mut volume, 0..=100)
+                    .show_value(false)
+                    .trailing_fill(true),
+            )
+            .on_hover_text("JetKVM playback volume on this computer");
+        ui.monospace(format!("{volume:>3}%"));
+        if slider.changed() {
+            audio.set_volume(volume);
+        }
+        // Apply every movement, but write to disk only when the drag ends.
+        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+            if let Err(e) = self.journal.history.save_volume(volume) {
+                tracing::warn!("Could not save JetKVM volume: {e}");
+            }
+        }
+        slider
+    }
+
     fn send_keyboard(&self) {
         let _ = self.input_tx.send(InputEvent::Keyboard {
             modifier: self.modifiers,
@@ -311,6 +529,7 @@ impl eframe::App for RemoteApp {
         if video != self.video_health {
             self.video_health = video;
             if !live {
+                self.live = None;
                 self.stop_job(if connected {
                     "Video unavailable"
                 } else {
@@ -329,6 +548,8 @@ impl eframe::App for RemoteApp {
         }
         let was_ai = self.ai;
         self.controls(ui, live);
+        let mut volume_drag = false;
+        let mut volume_focus = false;
         egui::Panel::top("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong(if self.ai {
@@ -351,6 +572,9 @@ impl eframe::App for RemoteApp {
                 {
                     audio.muted.store(!sound, Ordering::Relaxed);
                 }
+                let slider = self.volume_slider(ui, sound);
+                volume_drag = slider.dragged() || slider.drag_stopped();
+                volume_focus = slider.has_focus();
                 ui.separator();
                 if live {
                     ui.colored_label(Color32::from_rgb(90, 200, 90), "Connected");
@@ -374,7 +598,8 @@ impl eframe::App for RemoteApp {
                         },
                     );
                 }
-                ui.label(status);
+                ui.add(egui::Label::new(&status).truncate())
+                    .on_hover_text(status);
             });
         });
 
@@ -460,6 +685,17 @@ impl eframe::App for RemoteApp {
             .has_selection();
         for event in events {
             match event {
+                // A local volume drag may extend down into the video.
+                Event::PointerMoved(_) | Event::PointerButton { .. }
+                    if volume_drag && self.buttons == 0 =>
+                {
+                    continue
+                }
+                Event::Key {
+                    key: egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                    pressed: true,
+                    ..
+                } if volume_focus => continue,
                 Event::Key { .. } | Event::ModifiersChanged(_)
                     if selecting && self.held_keys.is_empty() && self.modifiers == 0 =>
                 {
@@ -595,9 +831,80 @@ mod tests {
     use eframe::App;
     use std::time::Instant;
 
+    #[test]
+    fn idle_voice_status_does_not_start_a_task() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let history =
+            History::init(rusqlite::Connection::open_in_memory().unwrap(), "fake").unwrap();
+        let mut app = RemoteApp::new(Arc::new(Shared::new()), tx, Config::default(), history);
+        let (live, _events) = Live::simulated();
+        app.live = Some(live);
+        assert!(!app.start_task(
+            &Default::default(),
+            "I don't see you do anything.".into(),
+            Some("id".into())
+        ));
+        assert!(app.job.is_none() && rx.try_recv().is_err());
+        assert!(!RemoteApp::status_question(
+            "What are you doing? Open the game."
+        ));
+    }
+
+    #[test]
+    fn shortcut_ends_live_once_and_never_forwards_to_jetkvm() {
+        let shared = Arc::new(Shared::new());
+        shared.connected.store(true, Ordering::Relaxed);
+        *shared.frame.lock().unwrap() = Some(Arc::new(VideoFrame {
+            width: 160,
+            height: 90,
+            rgba: vec![0; 160 * 90 * 4],
+            decoded_at: Instant::now(),
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg = Config {
+            openai_api_key: "test".into(),
+            ..Default::default()
+        };
+        let history =
+            History::init(rusqlite::Connection::open_in_memory().unwrap(), "fake").unwrap();
+        let mut app = RemoteApp::new(shared, tx, cfg, history);
+        app.ai = true;
+        let (live, notices) = Live::simulated();
+        app.live = Some(live);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut press = |key, pressed| {
+            let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+            let raw = egui::RawInput {
+                events: vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| app.ui(ui, &mut frame));
+            output.textures_delta.clear();
+            app.live.is_some()
+        };
+        assert!(!press(egui::Key::M, true));
+        assert!(notices.is_closed());
+        assert!(!press(egui::Key::M, true), "held key toggled twice");
+        press(egui::Key::M, false);
+        press(egui::Key::Escape, true);
+        assert!(app.live.is_none() && !app.ai);
+        assert!(rx.try_recv().is_err());
+    }
+
     // Run the real viewer with an in-memory sink, including egui redraws.
     fn viewer() -> impl FnMut(Vec<Event>) -> Vec<(u16, u16, u8)> {
-        let shared = Arc::new(Shared::new());
+        viewer_with(Arc::new(Shared::new()))
+    }
+
+    fn viewer_with(shared: Arc<Shared>) -> impl FnMut(Vec<Event>) -> Vec<(u16, u16, u8)> {
         shared.connected.store(true, Ordering::Relaxed);
         *shared.frame.lock().unwrap() = Some(Arc::new(VideoFrame {
             width: 160,
@@ -648,6 +955,25 @@ mod tests {
                 modifiers: Default::default(),
             },
         ]
+    }
+
+    #[test]
+    fn volume_drag_into_video_stays_local() {
+        let shared = Arc::new(Shared::new());
+        let mut run = viewer_with(shared.clone());
+        // The slider is beside "Audio waiting" in the default toolbar.
+        let start = Pos2::new(250., 12.);
+        let end = Pos2::new(225., 250.);
+        assert!(run(mac_button(start, PointerButton::Primary, true)).is_empty());
+        let level = shared.audio.volume();
+        assert!(
+            (1..100).contains(&level),
+            "expected a partial volume, got {level}"
+        );
+        assert!(run(vec![Event::PointerMoved(end)]).is_empty());
+        assert!(shared.audio.volume() < level);
+        assert!(run(mac_button(end, PointerButton::Primary, false)).is_empty());
+        assert_eq!(run(vec![Event::PointerMoved(end)]).len(), 1);
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub struct Config {
     pub dexter_api_key: String,
     pub llm_base_url: String,
     pub llm_api_key: String,
+    pub openai_api_key: String,
     pub tavily_api_key: String,
     pub llm_model: String,
     pub llm_input_usd_per_million: Option<f64>,
@@ -36,6 +37,7 @@ impl Default for Config {
             dexter_api_key: String::new(),
             llm_base_url: "https://openrouter.ai/api/v1".into(),
             llm_api_key: String::new(),
+            openai_api_key: String::new(),
             tavily_api_key: String::new(),
             llm_model: "meta/muse-ember-1.1".into(),
             llm_input_usd_per_million: None,
@@ -64,6 +66,9 @@ impl Config {
         }
         if let Ok(key) = std::env::var("LLM_API_KEY") {
             cfg.llm_api_key = key;
+        }
+        if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+            cfg.openai_api_key = key;
         }
         if let Ok(key) = std::env::var("TAVILY_API_KEY") {
             cfg.tavily_api_key = key;

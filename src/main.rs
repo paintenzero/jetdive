@@ -9,6 +9,7 @@ mod history;
 mod jetkvm;
 mod keyboard;
 mod keymap;
+mod live;
 mod mouse;
 mod planner;
 mod progress;
@@ -74,6 +75,11 @@ fn main() -> Result<()> {
     let config = Config::load(&config_path)?;
     let history = history::History::open(&config.url)?;
     let shared = Arc::new(Shared::new());
+    match history.volume() {
+        Ok(Some(volume)) => shared.audio.set_volume(volume),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("Could not restore JetKVM volume: {e}"),
+    }
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let native_options = eframe::NativeOptions {
