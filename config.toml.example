@@ -15,6 +15,10 @@ dexter_api_key = ""
 # OpenAI-compatible Chat Completions endpoint with images and native tools.
 llm_base_url = "https://openrouter.ai/api/v1"
 llm_model = "meta/muse-ember-1.1"
+# Muse Ember 1.1 requires reasoning, so false requests its minimum effort.
+llm_thinking = false
+# Used only when thinking is on. Choose minimal, low, medium, high, xhigh or max.
+llm_reasoning_effort = "medium"
 # LLM_API_KEY overrides this setting. Leave blank for keyless local servers.
 llm_api_key = ""
 # Optional GPT-Live-1.2 voice commands and visual waits in AI mode.

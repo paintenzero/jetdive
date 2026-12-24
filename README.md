@@ -236,6 +236,20 @@ screen and history, so disable **Web** for sensitive tasks. The planner receives
 snippets and excerpts as untrusted data for this task. The journal stores goals,
 status messages and the final answer, which may include links or findings.
 
+### Planner thinking
+
+Set `llm_thinking = false` in `config.toml` and restart the app to request
+reasoning off. OpenRouter's `meta/muse-ember-1.1` requires reasoning, so the
+app requests `minimal` for that model. Reasoning tokens may still appear in
+usage. Events shows the requested effort at the start of each task.
+
+To turn thinking on, set `llm_thinking = true` and choose a supported
+`llm_reasoning_effort`. This applies to the planner for typed and spoken
+commands. GPT-Live voice and visual monitoring use a separate session.
+The app sends [OpenRouter's reasoning effort](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
+as `reasoning.effort` and uses `reasoning_effort` for other Chat Completions
+endpoints. Model support varies.
+
 ### LLM usage and cost
 
 In the right panel, select **Task** (current or most recent prompt), **Session**,
@@ -281,6 +295,8 @@ mock HID receiver, never the real JetKVM.
 | `dexter_api_key` | `""` | Optional bearer token; `DEXTER_API_KEY` overrides it. |
 | `llm_base_url` | `https://openrouter.ai/api/v1` | Chat API base, without `/chat/completions`. |
 | `llm_model` | `meta/muse-ember-1.1` | Vision model supporting image data URLs and required native tool calls. |
+| `llm_thinking` | `false` | Request reasoning off, with minimum effort for Muse Ember 1.1 on OpenRouter. |
+| `llm_reasoning_effort` | `"medium"` | When enabled, choose `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. |
 | `llm_api_key` | `""` | Optional bearer token; `LLM_API_KEY` overrides it. |
 | `openai_api_key` | `""` | GPT-Live key. `OPENAI_API_KEY` overrides it. |
 | `tavily_api_key` | `""` | Optional web research key. `TAVILY_API_KEY` overrides it. |

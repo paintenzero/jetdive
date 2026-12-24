@@ -1,6 +1,6 @@
 [package]
 name = "jetkvm-remote"
-version = "0.3.23"
+version = "0.3.26"
 edition = "2021"
 description = "Basic JetKVM remote control client: WebRTC video, keyboard and mouse"
 

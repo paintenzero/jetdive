@@ -2,6 +2,30 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::Path;
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// App settings, loaded from config.toml.
 #[derive(Clone, Deserialize)]
 #[serde(default)]
@@ -15,6 +39,8 @@ pub struct Config {
     pub openai_api_key: String,
     pub tavily_api_key: String,
     pub llm_model: String,
+    pub llm_thinking: bool,
+    pub llm_reasoning_effort: ReasoningEffort,
     pub llm_input_usd_per_million: Option<f64>,
     pub llm_output_usd_per_million: Option<f64>,
     pub agent_max_steps: usize,
@@ -40,6 +66,8 @@ impl Default for Config {
             openai_api_key: String::new(),
             tavily_api_key: String::new(),
             llm_model: "meta/muse-ember-1.1".into(),
+            llm_thinking: false,
+            llm_reasoning_effort: ReasoningEffort::Medium,
             llm_input_usd_per_million: None,
             llm_output_usd_per_million: None,
             agent_max_steps: 50,
@@ -56,6 +84,23 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn uses_openrouter(&self) -> bool {
+        reqwest::Url::parse(&self.llm_base_url)
+            .is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
+    }
+
+    pub fn planner_effort(&self) -> &'static str {
+        if self.llm_thinking {
+            return self.llm_reasoning_effort.as_str();
+        }
+        // OpenRouter marks Muse Ember 1.1 reasoning as mandatory.
+        if self.uses_openrouter() && self.llm_model == "meta/muse-ember-1.1" {
+            "minimal"
+        } else {
+            "none"
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config file {}", path.display()))?;
