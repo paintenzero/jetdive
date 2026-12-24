@@ -174,6 +174,9 @@ impl RemoteApp {
             .filter(|l| l.ready)
             .map(|l| l.bridge.clone());
         if let Some(b) = &mut bridge {
+            if delegation.is_none() && !Self::status_question(&prompt) {
+                b.interrupt();
+            }
             b.delegation = delegation;
         }
         if crate::live::stop_request(&prompt) {
@@ -243,6 +246,13 @@ impl RemoteApp {
         }
     }
 
+    fn end_live(&mut self) {
+        if self.job.as_ref().is_some_and(dexter::Job::voice_task) {
+            self.stop_job("Voice task stopped");
+        }
+        self.live = None;
+    }
+
     fn live_controls(&mut self, ui: &mut egui::Ui, connected: bool) {
         let configured = !self.config.openai_api_key.trim().is_empty();
         let started = self.live.is_some();
@@ -271,9 +281,9 @@ impl RemoteApp {
             toggle |= ui
                 .add_enabled(started || (configured && connected), egui::Button::new(button))
                 .on_hover_text(if started {
-                    "Disconnect GPT-Live and release the microphone. Use Stop to cancel the planner."
+                    "Disconnect GPT-Live, release the microphone and cancel voice tasks. Typed tasks continue."
                 } else {
-                    "Enable microphone commands and spoken replies. JetKVM video is shared with GPT-Live only during visual waits."
+                    "OpenAI receives microphone audio, a desktop screenshot for each voice task step, and video during visual waits."
                 })
                 .clicked();
             ui.weak(ui.ctx().format_shortcut(&shortcut));
@@ -286,16 +296,16 @@ impl RemoteApp {
                 ui.spinner();
                 ui.label("Connecting…");
             } else if configured {
-                ui.weak("Mic + spoken replies · video during waits");
+                ui.weak("Mic + screenshots · video during waits");
             }
             ui.weak(if configured {
-                "OpenAI · billed while connected"
+                "OpenAI · Live + Luna charges"
             } else {
                 "Set OPENAI_API_KEY or openai_api_key to enable"
             });
         });
         if toggle && started {
-            self.live = None;
+            self.end_live();
             self.note("GPT-Live ended");
             return;
         }
@@ -317,7 +327,10 @@ impl RemoteApp {
                     if let Some(job) = &self.job {
                         job.attach(live.bridge.clone());
                     }
-                    self.note("GPT-Live connected");
+                    self.note(format!(
+                        "GPT-Live connected · Responses delegation · {}",
+                        crate::live::MODEL
+                    ));
                 }
                 Ok(Notice::Command { id, prompt }) => {
                     if live.ready && self.frame_size.is_some() {
@@ -342,10 +355,10 @@ impl RemoteApp {
                 }
                 Ok(Notice::Error(error)) => {
                     self.note(error);
-                    self.live = None;
+                    self.end_live();
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    self.live = None;
+                    self.end_live();
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
             }
@@ -409,6 +422,7 @@ impl RemoteApp {
                     if running && ui.button("Stop").clicked() {
                         self.stop_job("Stopped");
                         if let Some(live) = &self.live {
+                            live.bridge.interrupt();
                             live.bridge.reply("Stopped.");
                         }
                     } else if ready && submit && !switch {

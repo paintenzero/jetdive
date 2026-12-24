@@ -205,6 +205,14 @@ impl Job {
             cancel: Some(cancel),
         })
     }
+    pub fn voice_task(&self) -> bool {
+        self.output
+            .lock()
+            .unwrap()
+            .live
+            .as_ref()
+            .is_some_and(|b| b.delegation.is_some())
+    }
     pub fn attach(&self, live: crate::live::Bridge) {
         self.output.lock().unwrap().live = Some(live);
     }
@@ -218,13 +226,20 @@ impl Job {
             "Planner finished"
         );
         out.interrupt();
+        if let Some(b) = &out.live {
+            b.end_task();
+        }
         out.live = live;
         self.updates.send(prompt)?;
         Ok(())
     }
 
     pub fn stop(&mut self) -> Position {
-        let position = self.output.lock().unwrap().stop();
+        let mut out = self.output.lock().unwrap();
+        if let Some(b) = &out.live {
+            b.end_task();
+        }
+        let position = out.stop();
         self.cancel.take();
         position
     }

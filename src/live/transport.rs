@@ -1,4 +1,4 @@
-use super::{append, media, quiet_ack, session, Conversation, Notice, Request};
+use super::{append, media, session, Conversation, Notice, Request};
 use crate::{
     dexter,
     jetkvm::{self, Shared},
@@ -215,7 +215,7 @@ impl Call {
             .context("Live session request failed")?;
         ensure!(
             res.status().is_success(),
-            "Live session returned {}. Check OpenAI key, quota and gpt-live-1.2 access.",
+            "Live session returned {}. Check OpenAI key, quota and access to gpt-live-1.2 and gpt-6-luna.",
             res.status()
         );
         let reply: Value = res.json().await?;
@@ -239,12 +239,9 @@ impl Call {
                 Some(DataChannelEvent::OnMessage(msg)) => {
                     let event: Value = serde_json::from_slice(&msg.data)?;
                     #[cfg(test)]
-                    if event["type"] != "session.output_transcript.delta" {
-                        eprintln!(
-                            "Received {} code {:?}",
-                            event["type"],
-                            event["error"]["code"].as_str()
-                        );
+                    if event["event"]["type"] == "response.output_item.done" {
+                        let item = &event["event"]["item"];
+                        eprintln!("Live response item {} {}", item["type"], item["name"]);
                     }
                     match event["type"].as_str() {
                         Some("error" | "session.error") => bail!(
@@ -321,16 +318,16 @@ impl Call {
                     if let Some(notice) = conversation.poll(now) {
                         notices.send(notice)?;
                     }
+                    while let Some(event) = conversation.responses.next() {
+                        self.send(event).await?;
+                    }
                 }
                 req = requests.recv() => {
                     let Some(req) = req else { return Ok(()) };
-                    self.send(conversation.request(req)).await?;
+                    if let Some(event) = conversation.request(req) { self.send(event).await?; }
                 }
                 event = self.next() => {
                     let event = event?;
-                    if let Some(ack) = quiet_ack(&event) {
-                        self.send(ack).await?;
-                    }
                     if let Some(notice) = conversation.event(&event, enable_mic) {
                         notices.send(notice)?;
                     }
@@ -361,7 +358,7 @@ impl Call {
                     previous = Some(crate::progress::Scene::sample(&frame));
                     if now >= check_at {
                         if let Some(watch) = &conversation.watch {
-                            let check = format!("Inspect the latest video now. If this condition is visible, delegate to the client immediately without speaking. Otherwise keep watching. Condition data: {}",json!(watch.condition));
+                            let check = format!("Inspect the latest video now. If this condition is visible, delegate a watch_ready notification to Responses immediately without speaking. Otherwise keep watching. Condition data: {}",json!(watch.condition));
                             self.send(append("instructions",None,&check)).await?;
                         }
                         check_at = now + Duration::from_secs(5);
@@ -521,6 +518,123 @@ mod tests {
         })
         .await
         .context("Local WebRTC timeout")?
+    }
+
+    // Real managed Responses session, synthetic transcript and video. All
+    // output goes to a private channel, never to JetKVM or a Dexter server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "billed GPT-Live and Luna session with synthetic screenshots"]
+    async fn live_luna_tool() -> Result<()> {
+        use crate::{
+            agent::Task,
+            config::Config,
+            history::History,
+            jetkvm::{InputEvent, InputFilter},
+            live::Bridge,
+        };
+        let key = Config::load(std::path::Path::new("config.toml"))
+            .map_err(|_| anyhow::anyhow!("Check config.toml"))?
+            .openai_api_key;
+        let cfg = Config {
+            llm_base_url: String::new(),
+            dexter_url: String::new(),
+            agent_max_steps: 4,
+            ..Default::default()
+        };
+        let (errors, _failures) = mpsc::unbounded_channel();
+        let (tracks, _incoming) = mpsc::unbounded_channel();
+        let mut call = Call::new(errors, tracks).await?;
+        let test = async {
+            call.connect(key.trim()).await?;
+            let prompt="Look at the remote screen and press the letter matching its color (R for red, G for green) once, then tell me the new color in English.";
+            call.send(json!({"type":"response.item.create","event_id":"evt_test_request",
+                "item":{"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}})).await?;
+            call.send(json!({"type":"response.create","event_id":"evt_test_start"}))
+                .await?;
+            let mut c = Conversation::default();
+            c.event(&json!({"type":"session.input_transcript.delta","delta":prompt,"start_ms":0,"end_ms":50}),true);
+            loop {
+                let mut e = call.next().await?;
+                // This text-only fixture has no running input audio clock.
+                if e["type"] == "session.delegation.created" {
+                    e["offset_ms"] = json!(100);
+                }
+                ensure!(c.event(&e, true).is_none(), "Initial delegation failed");
+                if e["event"]["type"] == "response.completed" {
+                    break;
+                }
+            }
+            let Some(Notice::Command { id, prompt: heard }) =
+                c.poll(Instant::now() + Duration::from_secs(2))
+            else {
+                bail!("No inspection requested")
+            };
+            ensure!(heard == prompt, "Wrong task");
+            let shared = Arc::new(Shared::new());
+            shared
+                .connected
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let refresh = |blue: bool| {
+                let color = if blue {
+                    [0, 0, 255, 255]
+                } else {
+                    [0, 255, 0, 255]
+                };
+                *shared.frame.lock().unwrap() = Some(Arc::new(VideoFrame {
+                    width: 1280,
+                    height: 720,
+                    rgba: color.repeat(1280 * 720),
+                    decoded_at: Instant::now(),
+                }));
+            };
+            refresh(false);
+            let history = History::init(rusqlite::Connection::open_in_memory()?, "mock")?;
+            let mut task = Task::new(&cfg, false, heard, &history)?;
+            let (tx, mut requests) = mpsc::unbounded_channel();
+            task.live = Some(Bridge {
+                tx,
+                delegation: Some(id),
+            });
+            let (input, mut hid) = mpsc::unbounded_channel();
+            let _job = dexter::Job::start(task, shared.clone(), input, (0, 0), Default::default())?;
+            let mut filter = InputFilter::default();
+            let mut video = interval(Duration::from_millis(100));
+            let mut reports = 0;
+            let mut done = false;
+            loop {
+                tokio::select! {
+                    _=video.tick()=>refresh(reports==2),
+                    Some(input)=hid.recv()=> {
+                        match filter.dispatch(input) {
+                            Some(InputEvent::Keyboard{modifier:0,keys}) if reports==0 && keys==[10]=>reports=1,
+                            Some(InputEvent::Keyboard{modifier:0,keys}) if reports==1 && keys.is_empty()=>reports=2,
+                            _=>bail!("Unexpected simulated keyboard/mouse report"),
+                        }
+                    }
+                    Some(req)=requests.recv()=>{
+                        if let Request::Speak{text,..}=&req {
+                            ensure!(reports==2 && text.starts_with("Done:") && text.to_lowercase().contains("blue"),"Unexpected result: {text}");
+                            done=true;
+                        }
+                        if let Some(event)=c.request(req){call.send(event).await?;}
+                    }
+                    e=call.next()=>{
+                        let e=e?;
+                        ensure!(c.event(&e,true).is_none(),"Unexpected backend failure");
+                        if done {
+                            ensure!(e["event"]["item"]["type"]!="function_call","Repeated tool after finish");
+                            if e["event"]["type"]=="response.completed" {return Ok::<_,anyhow::Error>(());}
+                        }
+                    }
+                }
+                while let Some(event) = c.responses.next() {
+                    call.send(event).await?;
+                }
+            }
+        };
+        let result = timeout(Duration::from_secs(45), test).await;
+        call.finish().await;
+        result.context("Luna tool test timed out")?
     }
 
     // No KVM, microphone, speakers, planner API, or HID output in this test.

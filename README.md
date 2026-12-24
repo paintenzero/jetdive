@@ -162,8 +162,11 @@ a trusted network. Keep `config.toml` private.
 
 Set `openai_api_key` in your private `config.toml` or export `OPENAI_API_KEY`
 before launching. Use an OpenAI project key with access to
-[GPT-Live-1.2](https://developers.openai.com/api/docs/models/gpt-live-1.2).
-The planner keeps using its own provider and key. Live starts disconnected.
+[GPT-Live-1.2](https://developers.openai.com/api/docs/models/gpt-live-1.2)
+and `gpt-6-luna`. Live starts disconnected. GPT-Live handles speech and uses
+[native Responses delegation](https://developers.openai.com/api/docs/guides/live-delegation)
+to let Luna plan each spoken desktop task. Typed commands use `llm_model`,
+including when Live is connected.
 
 1. Switch to **AI** with JetKVM video connected. Click **Start Live** or
    press **⌘⇧M** on Mac (**Ctrl+Shift+M** on Linux) in the focused app.
@@ -178,12 +181,18 @@ The planner keeps using its own provider and key. Live starts disconnected.
    like “Don't play that card. End the turn instead.” A new command interrupts
    the current action immediately after the app recognizes the request.
 4. Click **End Live** or use the same shortcut to release the microphone and
-   close the billed connection. An active task can continue. To cancel it,
-   click **Stop** or say “stop” while listening. **Esc** ends both and
-   returns to Direct. Losing video also ends both.
+   close the billed connection. Ending Live stops voice tasks. Typed tasks
+   can continue. **Esc** ends both and returns to Direct. Losing video also
+   ends both.
 
-Spoken requests use the same planner and journal as typed requests. The app
-asks GPT-Live to stay silent until it receives a result. If speech arrives
+After `inspect_desktop` matches a fresh spoken request, Luna receives a JetKVM
+screenshot. It chooses one tool per step. The app validates and runs each tool
+using the same keyboard, Dexter, progress checks and Web permissions as typed
+tasks. Each result includes an updated screenshot, scaled down as needed to
+fit the WebRTC data channel. Luna calls `finish` or `blocked` to end the task.
+The Events panel shows the model and each step.
+
+The app asks GPT-Live to stay silent until it receives a result. If speech arrives
 without a planner request, the app reminds GPT-Live once. Speech alone cannot
 start a task without a Live delegation. The app also recognizes standalone
 English stop phrases locally from the microphone transcript if delegation
@@ -205,11 +214,12 @@ arrives within 15 seconds, the planner checks again. Without Live the planner
 uses timed waits. Brief settling delays after physical input still apply.
 
 Use headphones to reduce feedback. While listening, nearby speech can trigger
-actions. The app sends microphone audio, video during visual waits and planner
-results to OpenAI. It requests `store: false` and keeps no local audio recordings.
+actions. The app sends microphone audio, screenshots for voice task steps,
+video during visual waits and planner results to OpenAI. It requests `store: false` and keeps no local audio recordings.
 It saves accepted command text in the local journal. Live can paraphrase
 answers. [Live session charges](https://developers.openai.com/api/docs/pricing#live-session-duration)
-apply while connected and are separate from the planner usage panel.
+apply while connected. Luna Responses calls incur separate charges. The
+usage panel tracks the configured Chat Completions planner only.
 
 ### Web research with Tavily
 
@@ -241,11 +251,11 @@ status messages and the final answer, which may include links or findings.
 Set `llm_thinking = false` in `config.toml` and restart the app to request
 reasoning off. OpenRouter's `meta/muse-ember-1.1` requires reasoning, so the
 app requests `minimal` for that model. Reasoning tokens may still appear in
-usage. Events shows the requested effort at the start of each task.
+usage. Events shows the requested effort at the start of each typed task.
 
 To turn thinking on, set `llm_thinking = true` and choose a supported
-`llm_reasoning_effort`. This applies to the planner for typed and spoken
-commands. GPT-Live voice and visual monitoring use a separate session.
+`llm_reasoning_effort`. These settings apply to typed tasks. The Live
+session uses Luna’s default reasoning settings.
 The app sends [OpenRouter's reasoning effort](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
 as `reasoning.effort` and uses `reasoning_effort` for other Chat Completions
 endpoints. Model support varies.
@@ -269,7 +279,7 @@ and Tavily charges. Web results can increase the planner's input token count.
 
 The last session reopens on startup without resuming automation. Use **New**
 for a separate conversation or select an old session for follow-up tasks. The
-agent receives up to 24 recent task/result events and 12 steps, not the entire
+typed planner receives up to 24 recent task/result events and 12 steps, not the entire
 journal. On success after changing approaches it can save a tip describing the
 situation, failed technique and working alternative. The newest 24 tips are
 shared across sessions for that JetKVM URL. Review them under **Best practices**;
@@ -284,6 +294,9 @@ app before copying or removing the state directory, including SQLite sidecars.
 `cargo test` runs offline checks. `cargo test live_agent -- --ignored --nocapture`
 uses the configured providers (may incur charges) with a synthetic screen and
 mock HID receiver, never the real JetKVM.
+`cargo test live_luna_tool -- --ignored --nocapture` runs a billed OpenAI
+test with synthetic text, green and blue screenshots and a mock keyboard.
+It uses no microphone or real desktop.
 
 ## Configuration (`config.toml`)
 
@@ -298,11 +311,11 @@ mock HID receiver, never the real JetKVM.
 | `llm_thinking` | `false` | Request reasoning off, with minimum effort for Muse Ember 1.1 on OpenRouter. |
 | `llm_reasoning_effort` | `"medium"` | When enabled, choose `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. |
 | `llm_api_key` | `""` | Optional bearer token; `LLM_API_KEY` overrides it. |
-| `openai_api_key` | `""` | GPT-Live key. `OPENAI_API_KEY` overrides it. |
+| `openai_api_key` | `""` | GPT-Live and Luna key. `OPENAI_API_KEY` overrides it. |
 | `tavily_api_key` | `""` | Optional web research key. `TAVILY_API_KEY` overrides it. |
 | `llm_input_usd_per_million` | unset | Optional fallback price per million input tokens. |
 | `llm_output_usd_per_million` | unset | Optional fallback price per million output tokens. |
-| `agent_max_steps` | `50` | Maximum model calls per task. |
+| `agent_max_steps` | `50` | Maximum planner steps per task. |
 | `agent_screenshot_width` | `1440` | Maximum image width sent to the LLM. |
 | `agent_settle_ms` | `450` | Delay after input before observing the screen. |
 | `window_title` | `JetKVM Remote` | Window title. |

@@ -1,4 +1,4 @@
-//! Native OpenAI Chat Completions tools. Assistant text is never executable.
+//! Shared Chat Completions and Responses tools. Assistant text is never executable.
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -36,6 +36,12 @@ fn tool(name: &str, description: &str, field: &str, schema: Value) -> Value {
 }
 
 pub fn tools(web: &crate::tavily::Research<'_>, watch: bool, offline: bool) -> Vec<Value> {
+    catalog(web.can_search(), web.can_read(), watch, offline)
+}
+
+// Live registers a fixed superset once per session. Both paths still validate
+// against the smaller list available for this particular step.
+pub fn catalog(search: bool, read: bool, watch: bool, offline: bool) -> Vec<Value> {
     let string = json!({"type":"string"});
     let mut tools = vec![
         tool(
@@ -106,7 +112,7 @@ pub fn tools(web: &crate::tavily::Research<'_>, watch: bool, offline: bool) -> V
             props[field]["description"] = json!("Tight visible bounds [left,top,right,bottom] in thousandths. Width 10..180, height 10..200. Destination only for drag.");
         }
     }
-    if web.can_search() {
+    if search {
         tools.push(tool(
             "web_search",
             "Search Tavily for public game mechanics, guides, tactics, builds or patch notes. Returns numbered sources and snippets.",
@@ -114,7 +120,7 @@ pub fn tools(web: &crate::tavily::Research<'_>, watch: bool, offline: bool) -> V
             json!({"type":"string","minLength":1,"maxLength":crate::tavily::MAX_QUERY,"description":"Public search terms only. No private details, URLs or screen text containing identifiers."})
         ));
     }
-    if web.can_read() {
+    if read {
         tools.push(tool(
             "web_read",
             "Read relevant passages from one web_search result via Tavily. Use the source_id in the current web data.",
@@ -144,7 +150,10 @@ pub fn action(reply: &Value, offered: &[Value]) -> Result<Value> {
         calls.len()
     );
     ensure!(calls[0]["type"] == "function", "Unsupported tool type");
-    let function = &calls[0]["function"];
+    function(&calls[0]["function"], offered)
+}
+
+pub fn function(function: &Value, offered: &[Value]) -> Result<Value> {
     let name = function["name"].as_str().context("Missing tool name")?;
     let tool = offered
         .iter()

@@ -21,8 +21,8 @@ llm_thinking = false
 llm_reasoning_effort = "medium"
 # LLM_API_KEY overrides this setting. Leave blank for keyless local servers.
 llm_api_key = ""
-# Optional GPT-Live-1.2 voice commands and visual waits in AI mode.
-# OPENAI_API_KEY overrides this key. Start Live or its shortcut enables the mic, spoken replies and video during visual waits.
+# Optional GPT-Live-1.2 with gpt-6-luna Responses delegation for spoken tasks.
+# OPENAI_API_KEY overrides this key. Start Live or its shortcut enables the mic, spoken replies, screenshots for voice steps and video during waits.
 openai_api_key = ""
 # Optional fallback USD / million tokens when the API omits usage.cost.
 # Set both to your model's actual rates. Provider charges take precedence.
